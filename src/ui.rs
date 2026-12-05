@@ -33,6 +33,8 @@ struct Preview {
     keys: Option<platform::KeyboardGuard>,
     wheel: Option<platform::wheel::WheelGuard>,
     player: Option<Player>,
+    frame_error: String,
+    frame_task: Option<ComponentTask>,
     position: f64,
     duration: f64,
     volume: f64,
@@ -74,6 +76,8 @@ enum Msg {
     Error(String),
     Theme(ColorScheme),
     Play,
+    StepFrame(bool),
+    PreviousFrame(u64, Result<Option<f64>, String>),
     Seek(f64),
     Volume(f64),
     Tick(u64),
@@ -92,6 +96,9 @@ impl Preview {
         if let Some(task) = self.task.take() {
             task.cancel();
         }
+        if let Some(task) = self.frame_task.take() {
+            task.cancel();
+        }
         self.reader_expected = core::detect(&path).web_reader() && !path.is_dir();
         self.reader_navigated = false;
         self.path = Some(path.clone());
@@ -104,6 +111,7 @@ impl Preview {
         self.member_listener = Default::default();
         self.reader = Default::default();
         self.player = None;
+        self.frame_error.clear();
         self.position = 0.0;
         self.rate = 1.0;
         self.duration = 0.0;
@@ -163,6 +171,8 @@ impl Component for Preview {
             keys: None,
             wheel: None,
             player: None,
+            frame_error: String::new(),
+            frame_task: None,
             position: 0.0,
             duration: 0.0,
             volume: 0.8,
@@ -329,11 +339,12 @@ impl Component for Preview {
             }
             Msg::Zoom(delta) => self.zoom = (self.zoom + delta).clamp(0.1, 8.0),
             Msg::Info => self.info = !self.info,
-            Msg::Raw if self.kind() == Kind::Markdown => {}
             Msg::Raw => {
                 if let Some(reader) = self.reader.borrow().as_ref() {
-                    let _ =
-                        reader.execute_script("document.getElementById('mode').click()", |_| {});
+                    let _ = reader.execute_script(
+                        "window.toggleRaw ? window.toggleRaw() : document.getElementById('mode').click()",
+                        |_| {},
+                    );
                 } else {
                     self.raw = !self.raw;
                 }
@@ -422,13 +433,65 @@ impl Component for Preview {
                 self.dark = t == ColorScheme::Dark;
             }
             Msg::Play => {
+                self.frame_error.clear();
+                if let Some(task) = self.frame_task.take() {
+                    task.cancel();
+                }
                 if let Some(p) = &mut self.player
                     && let Err(e) = p.toggle()
                 {
                     self.error = e
                 }
             }
+            Msg::StepFrame(forward) if self.kind() == Kind::Video && self.frame_task.is_none() => {
+                self.frame_error.clear();
+                if let Some(p) = &mut self.player
+                    && p.can_step()
+                {
+                    if forward {
+                        if p.next_frame().is_err() {
+                            self.frame_error = "无法定位下一帧".into();
+                        }
+                    } else if let Some(path) = self.path.clone() {
+                        match p.pause_for_step() {
+                            Ok(position) => {
+                                let generation = self.generation;
+                                self.frame_task = Some(c.spawn_background(move |cancel| {
+                                    Msg::PreviousFrame(
+                                        generation,
+                                        platform::media::previous_frame(&path, position, || {
+                                            cancel.is_cancelled()
+                                        }),
+                                    )
+                                }));
+                            }
+                            Err(_) => self.frame_error = "无法定位上一帧".into(),
+                        }
+                    }
+                }
+            }
+            Msg::PreviousFrame(generation, result)
+                if generation == self.generation && self.frame_task.take().is_some() =>
+            {
+                match result {
+                    Ok(Some(position)) => {
+                        if self
+                            .player
+                            .as_ref()
+                            .is_some_and(|p| p.seek(position).is_err())
+                        {
+                            self.frame_error = "无法定位上一帧".into();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => self.frame_error = "无法定位上一帧".into(),
+                }
+            }
             Msg::Seek(value) => {
+                self.frame_error.clear();
+                if let Some(task) = self.frame_task.take() {
+                    task.cancel();
+                }
                 self.position = value;
                 if let Some(p) = &self.player
                     && let Err(e) = p.seek(value)
@@ -444,7 +507,10 @@ impl Component for Preview {
                 }
             }
             Msg::Tick(generation) if generation == self.generation => {
-                if let Some(p) = &self.player {
+                if let Some(p) = &mut self.player {
+                    if let Err(error) = p.refresh_state() {
+                        self.error = error;
+                    }
                     p.resize(self.info);
                     (self.position, self.duration) = p.progress();
                     c.spawn_background(move |cancel| {
@@ -831,7 +897,36 @@ impl Preview {
                         .content(SymbolIcon::new().symbol(symbol))
                         .tooltip(label)
                 };
-                let compact = platform::content_width(false) < 520.0;
+                let video = doc.kind == Kind::Video;
+                let mut playback = vec![icon(
+                    if playing { Symbol::Pause } else { Symbol::Play },
+                    if playing { "暂停" } else { "播放" },
+                    Msg::Play,
+                )];
+                if video {
+                    let can_step = self.duration > 0.0
+                        && self.frame_task.is_none()
+                        && self.player.as_ref().is_some_and(Player::can_step);
+                    for (symbol, label, forward) in [
+                        (Symbol::Previous, "上一帧", false),
+                        (Symbol::Next, "下一帧", true),
+                    ] {
+                        playback.push(
+                            Button::new()
+                                .style(ButtonStyle::Subtle)
+                                .width(48.0)
+                                .height(36.0)
+                                .resource_overrides(button_colors(white))
+                                .automation_name(label)
+                                .is_enabled(can_step)
+                                .on_click(c.message(Msg::StepFrame(forward)))
+                                .content(SymbolIcon::new().symbol(symbol))
+                                .tooltip(label),
+                        );
+                    }
+                }
+                let compact =
+                    platform::content_width(self.info) < if video { 685.0 } else { 520.0 };
                 let controls = Grid::new()
                     .rows(if compact {
                         vec![GridLength::Auto, GridLength::Auto]
@@ -845,11 +940,7 @@ impl Preview {
                         GridLength::Auto,
                     ])
                     .children((
-                        icon(
-                            if playing { Symbol::Pause } else { Symbol::Play },
-                            if playing { "暂停" } else { "播放" },
-                            Msg::Play,
-                        ),
+                        row(playback, 2.0),
                         TextBlock::new()
                             .grid_column(1)
                             .margin(Thickness::xy(12.0, 0.0))
@@ -907,7 +998,14 @@ impl Preview {
                         .padding(Thickness::xy(12.0, 8.0))
                         .corner_radius(12.0)
                         .background(Color::rgb(36, 38, 44))
-                        .content(controls),
+                        .content(if self.frame_error.is_empty() {
+                            controls
+                        } else {
+                            StackPanel::new().children((
+                                controls,
+                                TextBlock::new().text(&self.frame_error).foreground(white),
+                            ))
+                        }),
                 )
             }
             Kind::Unknown => self.center("暂不支持此文件类型 · 按 Enter 使用默认应用打开", muted),

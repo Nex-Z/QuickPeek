@@ -96,8 +96,29 @@ foreach($file in 'readme.md','example.txt','example.rs','example.json','invalid.
             Wait-Until {(Names $process) -contains '1.5×'} 'Playback rate did not change'
             $root=[System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
             $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'播放进度')
-            $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition).GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(4.0)
+            $progress = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition).GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+            $progress.SetValue(4.0)
             Wait-Until {((Names $process) -join '|') -match '00:04 / 00:08'} 'Seek failed'
+            $nextFrame = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'下一帧')
+            $previousFrame = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'上一帧')
+            Wait-Until {$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$nextFrame).Current.IsEnabled} 'Next frame did not become available'
+            $start = $progress.Current.Value
+            Invoke-Control $process '下一帧'
+            Wait-Until {$progress.Current.Value -gt $start} 'Next frame did not advance'
+            $next = $progress.Current.Value
+            if([Math]::Abs(($next - $start) - 1.0/24.0) -gt 0.003) {
+                throw "Next frame did not advance by one frame: $start -> $next"
+            }
+            Wait-Until {$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$previousFrame).Current.IsEnabled} 'Previous frame did not become available'
+            Invoke-Control $process '上一帧'
+            Wait-Until {$progress.Current.Value -lt $next} 'Previous frame did not move backward'
+            if([Math]::Abs($progress.Current.Value - $start) -gt 0.003) {
+                throw "Previous frame did not return to $start"
+            }
+            Start-Sleep -Milliseconds 400
+            if([Math]::Abs($progress.Current.Value - $start) -gt 0.003) {
+                throw 'Playback resumed after frame stepping'
+            }
         }
         # WebView content, source toggles and search are checked by test-reader.cjs.
         $results += "$file : PASS"

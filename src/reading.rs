@@ -1,5 +1,4 @@
 use crate::core::{Document, Kind};
-use base64::Engine;
 use calamine::{Reader, ReaderRef};
 use serde::Serialize;
 use std::{
@@ -75,25 +74,7 @@ struct Payload<'a> {
     archive_entries: &'a [crate::archive::Entry],
     sheets: Vec<SheetPreview<'a>>,
     notice: &'a str,
-}
-
-fn local_image(document: &Path, source: &str) -> Option<String> {
-    let base = std::fs::canonicalize(document.parent()?).ok()?;
-    let target = std::fs::canonicalize(base.join(source)).ok()?;
-    if !target.starts_with(&base) || target.metadata().ok()?.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    let mime = match target.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => return None,
-    };
-    Some(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(std::fs::read(target).ok()?)
-    ))
+    sandbox: Option<String>,
 }
 
 pub fn prepare(
@@ -174,69 +155,15 @@ pub fn prepare(
     } else {
         Vec::new()
     };
+    let mut has_mermaid = false;
+    let mut has_math = false;
     let rendered = match doc.kind {
         Kind::Markdown => {
-            let parser = pulldown_cmark::Parser::new_ext(
-                &doc.text,
-                pulldown_cmark::Options::ENABLE_TABLES
-                    | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
-                    | pulldown_cmark::Options::ENABLE_TASKLISTS,
-            );
-            let mut html = String::new();
-            let parser = parser.map(|event| match event {
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image {
-                    link_type,
-                    dest_url,
-                    title,
-                    id,
-                }) => {
-                    let dest_url = local_image(path, &dest_url)
-                        .map(Into::into)
-                        .unwrap_or(dest_url);
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image {
-                        link_type,
-                        dest_url,
-                        title,
-                        id,
-                    })
-                }
-                event => event,
-            });
-            if doc.text.len() > 512 * 1024 {
-                let mut events = Vec::new();
-                let mut depth = 0usize;
-                let mut blocks = 0;
-                for event in parser {
-                    if cancelled() {
-                        return Err("预览已取消".into());
-                    }
-                    match &event {
-                        pulldown_cmark::Event::Start(_) => depth += 1,
-                        pulldown_cmark::Event::End(_) => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                blocks += 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                    events.push(event);
-                    if depth == 0 && blocks >= 160 {
-                        let mut page = String::new();
-                        pulldown_cmark::html::push_html(&mut page, events.drain(..));
-                        rendered_pages.push(page);
-                        blocks = 0;
-                    }
-                }
-                if !events.is_empty() {
-                    let mut page = String::new();
-                    pulldown_cmark::html::push_html(&mut page, events.into_iter());
-                    rendered_pages.push(page);
-                }
-            } else {
-                pulldown_cmark::html::push_html(&mut html, parser);
-            }
-            html
+            let md = crate::markdown::render(path, &doc.text, cancelled)?;
+            has_mermaid = md.has_mermaid;
+            has_math = md.has_math;
+            rendered_pages = md.rendered_pages;
+            md.rendered
         }
         // HTML reuses the original text, rather than embedding a second copy.
         _ => String::new(),
@@ -285,6 +212,34 @@ pub fn prepare(
             .unwrap_or("plaintext"),
         _ => "plaintext",
     };
+    let sandbox = if doc.kind == Kind::Markdown && (has_mermaid || has_math) {
+        let filename = format!("{stem}.sandbox.html");
+        let target = directory.join(&filename);
+        preview.1.push(target.clone());
+        let mermaid_script = if has_mermaid {
+            format!(
+                "<script>{}</script>",
+                include_str!("../assets/vendor/mermaid.min.js")
+            )
+        } else {
+            String::new()
+        };
+        let katex_script = if has_math {
+            format!(
+                "<script>{}</script>",
+                include_str!("../assets/vendor/katex.min.js")
+            )
+        } else {
+            String::new()
+        };
+        let sandbox_html = include_str!("../assets/sandbox.html")
+            .replace("__MERMAID_SCRIPT__", &mermaid_script)
+            .replace("__KATEX_SCRIPT__", &katex_script);
+        std::fs::write(target, sandbox_html).map_err(|e| e.to_string())?;
+        Some(filename)
+    } else {
+        None
+    };
     let payload = Payload {
         kind: doc.kind,
         language,
@@ -295,6 +250,7 @@ pub fn prepare(
         archive_entries: &archive_entries,
         sheets: metadata,
         notice: &notice,
+        sandbox,
     };
     let target = directory.join(format!("{stem}.data.js"));
     preview.1.push(target.clone());

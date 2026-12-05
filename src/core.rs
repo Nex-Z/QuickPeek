@@ -88,6 +88,12 @@ impl Kind {
 }
 
 pub fn detect(path: &Path) -> Kind {
+    if let Some(name) = path.file_name().and_then(|x| x.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.len() > 7 && lower.ends_with(".tar.gz") {
+            return Kind::Archive;
+        }
+    }
     match path
         .extension()
         .and_then(|x| x.to_str())
@@ -95,7 +101,8 @@ pub fn detect(path: &Path) -> Kind {
         .to_ascii_lowercase()
         .as_str()
     {
-        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "webp" | "ico" => Kind::Image,
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "webp" | "ico" | "heic"
+        | "heif" | "avif" => Kind::Image,
         "mp4" | "m4v" | "mov" | "wmv" | "avi" | "mkv" | "webm" => Kind::Video,
         "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "wma" => Kind::Audio,
         "html" | "htm" => Kind::Html,
@@ -103,7 +110,7 @@ pub fn detect(path: &Path) -> Kind {
         "xlsx" | "xls" | "xlsb" | "ods" => Kind::Spreadsheet,
         "docx" => Kind::Word,
         "pptx" => Kind::PowerPoint,
-        "zip" | "7z" | "rar" => Kind::Archive,
+        "zip" | "7z" | "rar" | "tar" | "tgz" => Kind::Archive,
         "svg" => Kind::Svg,
         "eml" => Kind::Email,
         "rtf" => Kind::Rtf,
@@ -247,33 +254,7 @@ fn load_document(
         return Err("预览已取消".into());
     }
     let image = if kind == Kind::Image {
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        let reader = image::ImageReader::new(std::io::Cursor::new(&data))
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?;
-        if reader.format() == Some(image::ImageFormat::WebP) {
-            // WIC WebP support varies by system. Transcode only this format,
-            // using fast compression rather than recompressing every image.
-            use image::{
-                ImageEncoder,
-                codecs::png::{CompressionType, FilterType, PngEncoder},
-            };
-            let image = reader.decode().map_err(|e| e.to_string())?.into_rgba8();
-            let (width, height) = image.dimensions();
-            let mut encoded = Vec::new();
-            PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, FilterType::Adaptive)
-                .write_image(
-                    image.as_raw(),
-                    width,
-                    height,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| e.to_string())?;
-            Some((std::sync::Arc::from(encoded), width, height))
-        } else {
-            let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
-            Some((std::sync::Arc::from(data), width, height))
-        }
+        Some(crate::image_decode::load_image(path)?)
     } else {
         None
     };

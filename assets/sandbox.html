@@ -1,0 +1,96 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; object-src 'none'; frame-src 'none';">
+<style>html,body{margin:0;padding:0;background:transparent;font:16px/1.6 'Segoe UI','Microsoft YaHei',sans-serif}#stage{position:absolute;left:0;top:0;width:1400px;min-height:400px}</style>
+<div id="stage"></div>
+__MERMAID_SCRIPT__
+__KATEX_SCRIPT__
+<script>
+'use strict';
+let mermaidDark = null;
+let renderSeq = 0;
+let mermaidQueue = Promise.resolve();
+const stage = document.getElementById('stage');
+
+function ensureMermaid(dark) {
+  if (typeof window.mermaid === 'undefined') {
+    throw new Error('Mermaid 渲染器不可用');
+  }
+  const wantDark = Boolean(dark);
+  if (mermaidDark !== wantDark) {
+    window.mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: wantDark ? 'dark' : 'default',
+      htmlLabels: false,
+      flowchart: { htmlLabels: false, useMaxWidth: false },
+      class: { htmlLabels: false },
+      sequence: { useMaxWidth: false },
+      gantt: { useMaxWidth: false },
+      er: { useMaxWidth: false },
+      state: { useMaxWidth: false },
+      fontFamily: "'Segoe UI', 'Microsoft YaHei', sans-serif",
+      maxTextSize: 32768,
+      maxEdges: 500,
+      suppressErrorRendering: true,
+    });
+    mermaidDark = wantDark;
+  }
+}
+
+function renderMermaidSerialized(source, dark) {
+  const run = async () => {
+    ensureMermaid(dark);
+    const target = document.createElement('div');
+    target.dataset.renderId = String(++renderSeq);
+    stage.append(target);
+    try {
+      const id = 'qp-m-' + target.dataset.renderId;
+      const result = await window.mermaid.render(id, String(source || ''), target);
+      const svg = typeof result === 'string' ? result : result?.svg;
+      if (!svg || !svg.includes('<svg')) {
+        throw new Error('未生成有效 SVG');
+      }
+      return svg;
+    } finally {
+      target.remove();
+    }
+  };
+  const next = mermaidQueue.then(run, run);
+  mermaidQueue = next.catch(() => {});
+  return next;
+}
+
+window.addEventListener('message', async (event) => {
+  if (event.source !== window.parent) return;
+  const req = event.data;
+  if (!req || typeof req !== 'object' || typeof req.id !== 'number') return;
+  try {
+    if (req.kind === 'mermaid') {
+      const svg = await renderMermaidSerialized(req.source, req.dark);
+      window.parent.postMessage({ id: req.id, ok: true, svg }, '*');
+    } else if (req.kind === 'math') {
+      if (typeof window.katex === 'undefined') {
+        throw new Error('KaTeX 渲染器不可用');
+      }
+      const html = window.katex.renderToString(String(req.source || ''), {
+        output: 'mathml',
+        displayMode: Boolean(req.displayMode),
+        throwOnError: true,
+        strict: false,
+        trust: false,
+        maxSize: 500,
+        maxExpand: 1000,
+      });
+      window.parent.postMessage({ id: req.id, ok: true, html }, '*');
+    } else {
+      window.parent.postMessage({ id: req.id, ok: false, error: '未知渲染类型' }, '*');
+    }
+  } catch (err) {
+    const message = err && typeof err.message === 'string' ? err.message : String(err || '渲染失败');
+    window.parent.postMessage({ id: req.id, ok: false, error: message }, '*');
+  }
+});
+
+window.parent.postMessage({ type: 'sandbox-ready' }, '*');
+</script>
+</html>

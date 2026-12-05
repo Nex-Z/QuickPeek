@@ -612,3 +612,18 @@ pub fn standby() {
         .detach();
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::supports;
+    use std::path::Path;
+
+    #[test]
+    fn routes_system_codec_images_to_classic_preview_entry_point() {
+        assert!(!supports(Path::new("photo.heic")));
+        assert!(!supports(Path::new("photo.HEIF")));
+        assert!(!supports(Path::new("photo.avif")));
+        assert!(supports(Path::new("photo.png")));
+        assert!(supports(Path::new("photo.webp")));
+    }
+}

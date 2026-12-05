@@ -61,6 +61,10 @@ New-Item -ItemType Directory -Force $licenses | Out-Null
 $summary = @('# Third-party dependencies', '', 'QuickPeek uses Windows App SDK and Microsoft Visual C++ Redistributable runtime components.', 'Runtime terms: https://www.nuget.org/packages/Microsoft.WindowsAppSDK.Runtime/2.4.0', '')
 $summary += 'highlight.js 11.11.1: BSD-3-Clause (bundled offline browser syntax highlighting)'
 Copy-Item -LiteralPath 'assets/vendor/highlight.LICENSE' -Destination (Join-Path $licenses 'highlight.js-LICENSE.txt')
+$summary += 'mermaid 12.4.1: MIT (bundled offline Markdown Mermaid diagram rendering)'
+Copy-Item -LiteralPath 'assets/vendor/mermaid.LICENSE' -Destination (Join-Path $licenses 'mermaid-LICENSE.txt')
+$summary += 'katex 0.19.1: MIT (bundled offline Markdown LaTeX MathML rendering)'
+Copy-Item -LiteralPath 'assets/vendor/katex.LICENSE' -Destination (Join-Path $licenses 'katex-LICENSE.txt')
 foreach ($package in $metadata.packages | Where-Object name -ne quickpeek) {
     $summary += "$($package.name) $($package.version): $($package.license)"
     $packageDir = Split-Path $package.manifest_path
