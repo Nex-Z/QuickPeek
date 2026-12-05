@@ -1395,12 +1395,14 @@ mod explorer_live_tests {
             .prefix("quickpeek-shellview-test-")
             .tempdir()
             .unwrap();
-        let a = dir.path().join("a_small.txt");
-        let b = dir.path().join("b_mid.txt");
-        let c = dir.path().join("c_large.txt");
-        let sub = dir.path().join("z_folder");
-        let skip = dir.path().join("d_unknown.bin");
-        let missing = dir.path().join("not-in-view.txt");
+        // Shell returns long paths even when TEMP uses an 8.3 alias.
+        let root = crate::core::normalize_path(dir.path());
+        let a = root.join("a_small.txt");
+        let b = root.join("b_mid.txt");
+        let c = root.join("c_large.txt");
+        let sub = root.join("z_folder");
+        let skip = root.join("d_unknown.bin");
+        let missing = root.join("not-in-view.txt");
         std::fs::write(&a, vec![b'a'; 16]).unwrap();
         std::fs::write(&b, vec![b'b'; 2048]).unwrap();
         std::fs::write(&c, vec![b'c'; 65_536]).unwrap();
@@ -1455,7 +1457,7 @@ mod explorer_live_tests {
             eb.Initialize(host, &rect, Some(&fs))
                 .expect("Initialize ExplorerBrowser");
 
-            let dir_h = HSTRING::from(dir.path().as_os_str());
+            let dir_h = HSTRING::from(root.as_os_str());
             let dir_item: IShellItem =
                 SHCreateItemFromParsingName(PCWSTR(dir_h.as_ptr()), None)
                     .expect("SHCreateItemFromParsingName");

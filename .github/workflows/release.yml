@@ -16,7 +16,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Check version and tools
@@ -30,7 +30,7 @@ jobs:
               (Get-Content scripts/installer.iss -First 1) -ne ('#define AppVersion "' + $version + '"')) {
             throw 'Tag, Cargo and installer versions must match'
           }
-          rustup default stable
+          rustup default 1.98.1
           rustup component add clippy
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (!(Test-Path $iscc)) {
@@ -41,6 +41,8 @@ jobs:
       - name: Test, lint and package Windows x64
         shell: pwsh
         run: |
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
           ./scripts/package.ps1
           & $env:ISCC /Qp scripts/installer.iss
           if ($LASTEXITCODE) { throw 'Installer build failed' }
