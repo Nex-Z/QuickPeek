@@ -32,6 +32,199 @@ const WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT: i32 = 0x8898_2F80_u32 as i32;
 const WINCODEC_ERR_COMPONENTINITIALIZEFAILURE: i32 = 0x8898_2F8B_u32 as i32;
 const WINCODEC_ERR_UNSUPPORTEDOPERATION: i32 = 0x8898_2F81_u32 as i32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Rotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub fn rotate_right(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg90,
+            Self::Deg90 => Self::Deg180,
+            Self::Deg180 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+        }
+    }
+
+    pub fn rotate_left(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg270,
+            Self::Deg90 => Self::Deg0,
+            Self::Deg180 => Self::Deg90,
+            Self::Deg270 => Self::Deg180,
+        }
+    }
+
+    pub fn swaps_axes(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+
+    pub fn degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+
+    pub fn effective_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        if self.swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImageScaleMode {
+    Fit,
+    ActualPixels,
+    Custom(f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageGeometry {
+    pub logical_w: f64,
+    pub logical_h: f64,
+    pub logical_scale: f64,
+    pub physical_percent: f64,
+}
+
+/// Computes logical DIP display dimensions and physical zoom percentage for an image.
+/// In `ActualPixels` mode, 1 source pixel maps to exactly 1 physical screen pixel
+/// (`logical_w = eff_w / dpi_scale`, `logical_h = eff_h / dpi_scale`, `physical_percent = 100.0`).
+pub fn compute_image_geometry(
+    src_size: (u32, u32),
+    rotation: Rotation,
+    viewport: (f64, f64),
+    dpi_scale: f64,
+    mode: ImageScaleMode,
+    fit_upscale: bool,
+) -> ImageGeometry {
+    let (eff_w, eff_h) = rotation.effective_dimensions(src_size.0, src_size.1);
+    let eff_w = (eff_w.max(1)) as f64;
+    let eff_h = (eff_h.max(1)) as f64;
+    let vw = viewport.0.max(1.0);
+    let vh = viewport.1.max(1.0);
+    let dpi = if dpi_scale.is_finite() && dpi_scale > 0.1 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let actual_logical_scale = 1.0 / dpi;
+    let raw_fit = (vw / eff_w).min(vh / eff_h);
+    let fit_logical_scale = if fit_upscale {
+        raw_fit
+    } else {
+        raw_fit.min(actual_logical_scale)
+    };
+    let logical_scale = match mode {
+        ImageScaleMode::Fit => fit_logical_scale,
+        ImageScaleMode::ActualPixels => actual_logical_scale,
+        ImageScaleMode::Custom(physical_zoom) => physical_zoom.clamp(0.05, 16.0) / dpi,
+    };
+    ImageGeometry {
+        logical_w: eff_w * logical_scale,
+        logical_h: eff_h * logical_scale,
+        logical_scale,
+        physical_percent: logical_scale * dpi * 100.0,
+    }
+}
+
+pub fn decode_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    if is_system_codec_extension(path) {
+        let data = read_bounded(path)?;
+        let container = detect_isobmff_container(&data);
+        if container == ContainerKind::Other
+            && let Ok(reader) =
+                image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()
+            && reader.format().is_some()
+        {
+            return decode_rgba_from_bytes(&data);
+        }
+        return decode_rgba_via_wic(&data, container);
+    }
+    let data = read_bounded(path)?;
+    decode_rgba_from_bytes(&data)
+}
+
+fn decode_rgba_from_bytes(data: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    validate_dimensions(width, height)?;
+    let decoded = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())?
+        .into_rgba8();
+    let (width, height) = decoded.dimensions();
+    validate_dimensions(width, height)?;
+    Ok((decoded.into_raw(), width, height))
+}
+
+pub fn rotate_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    rotation: Rotation,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    validate_dimensions(width, height)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "图片尺寸溢出".to_string())?;
+    if rgba.len() != expected {
+        return Err("图片像素缓冲区大小不匹配".into());
+    }
+    if rotation == Rotation::Deg0 {
+        return Ok((rgba.to_vec(), width, height));
+    }
+    let buf = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "无法构造图片缓冲区".to_string())?;
+    let rotated = match rotation {
+        Rotation::Deg0 => buf,
+        Rotation::Deg90 => image::imageops::rotate90(&buf),
+        Rotation::Deg180 => image::imageops::rotate180(&buf),
+        Rotation::Deg270 => image::imageops::rotate270(&buf),
+    };
+    let (out_w, out_h) = rotated.dimensions();
+    Ok((rotated.into_raw(), out_w, out_h))
+}
+
+pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = rgba.to_vec();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    bgra
+}
+
+pub fn decode_and_rotate_png(path: &Path, rotation: Rotation) -> Result<(Arc<[u8]>, u32, u32), String> {
+    let (rgba, width, height) = decode_rgba(path)?;
+    let (rotated, out_w, out_h) = rotate_rgba(&rgba, width, height, rotation)?;
+    let encoded = encode_fast_png(&rotated, out_w, out_h)?;
+    Ok((Arc::from(encoded), out_w, out_h))
+}
+
+pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    validate_dimensions(width, height)?;
+    let mut encoded = Vec::new();
+    PngEncoder::new_with_quality(&mut encoded, CompressionType::Default, FilterType::Adaptive)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(encoded)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainerKind {
     Heif,
@@ -242,7 +435,7 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn encode_fast_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+pub fn encode_fast_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut encoded = Vec::new();
     PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, FilterType::Adaptive)
         .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
@@ -297,6 +490,12 @@ fn propvariant_to_u16(value: &PROPVARIANT) -> Option<u16> {
 }
 
 fn decode_via_wic(data: &[u8], container: ContainerKind) -> Result<(Arc<[u8]>, u32, u32), String> {
+    let (rgba, width, height) = decode_rgba_via_wic(data, container)?;
+    let encoded = encode_fast_png(&rgba, width, height)?;
+    Ok((Arc::from(encoded), width, height))
+}
+
+fn decode_rgba_via_wic(data: &[u8], container: ContainerKind) -> Result<(Vec<u8>, u32, u32), String> {
     let _com = ComGuard::enter().map_err(|hr| classify_wic_failure(container, hr.0))?;
     unsafe {
         let factory: IWICImagingFactory =
@@ -364,8 +563,7 @@ fn decode_via_wic(data: &[u8], container: ContainerKind) -> Result<(Arc<[u8]>, u
             .CopyPixels(std::ptr::null(), stride, &mut rgba)
             .map_err(|e| classify_wic_failure(container, e.code().0))?;
 
-        let encoded = encode_fast_png(&rgba, width, height)?;
-        Ok((Arc::from(encoded), width, height))
+        Ok((rgba, width, height))
     }
 }
 

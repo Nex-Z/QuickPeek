@@ -294,6 +294,34 @@ fn decode(data: &[u8]) -> Result<String, String> {
     })
 }
 
+pub const MAX_NAV_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim_prefix(&resolved)
+}
+
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let value = path.to_string_lossy();
+    if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{unc}"))
+    } else if let Some(rest) = value.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
 pub fn siblings(path: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = path
         .parent()
@@ -303,7 +331,7 @@ pub fn siblings(path: &Path) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|e| e.path())
-        .filter(|p| detect(p) != Kind::Unknown || p == path)
+        .filter(|p| detect(p) != Kind::Unknown || same_path(p, path))
         .collect();
     files.sort_by_cached_key(|p| {
         p.file_name()
@@ -311,10 +339,188 @@ pub fn siblings(path: &Path) -> Vec<PathBuf> {
             .to_string_lossy()
             .to_lowercase()
     });
-    if !files.iter().any(|p| p == path) {
+    if !files.iter().any(|p| same_path(p, path)) {
         files.push(path.into());
     }
     files
+}
+
+/// Filter and deduplicate a raw Explorer view order in O(N) without filesystem syscalls,
+/// preserving exact visual order. Returns `None` if `raw_items` is empty or does not
+/// contain `selected` (rejecting stale/mismatched lists so callers safely fall back).
+pub fn filter_explorer_order(selected: &Path, raw_items: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    if raw_items.is_empty() {
+        return None;
+    }
+    let selected_key = path_key(selected);
+    let mut seen = std::collections::HashSet::with_capacity(raw_items.len());
+    let mut result = Vec::with_capacity(raw_items.len());
+    let mut saw_selected = false;
+    for raw in raw_items {
+        let item = strip_verbatim_prefix(raw);
+        let key = item.to_string_lossy().to_lowercase();
+        let is_selected = key == selected_key;
+        if !is_selected && detect(&item) == Kind::Unknown {
+            continue;
+        }
+        if !seen.insert(key) {
+            continue;
+        }
+        if is_selected {
+            saw_selected = true;
+        }
+        result.push(item);
+    }
+    if !saw_selected {
+        return None;
+    }
+    Some(result)
+}
+
+pub fn resolve_navigation_list(selected: &Path, explorer_order: Option<&[PathBuf]>) -> Vec<PathBuf> {
+    if let Some(order) = explorer_order
+        && let Some(filtered) = filter_explorer_order(selected, order)
+    {
+        return filtered;
+    }
+    siblings(&normalize_path(selected))
+}
+
+pub fn step_navigation(files: &[PathBuf], current: &Path, step: i32) -> Option<PathBuf> {
+    if files.len() <= 1 || step == 0 {
+        return None;
+    }
+    let current_key = path_key(current);
+    let len = files.len() as i32;
+    let start = files
+        .iter()
+        .position(|p| path_key(p) == current_key)
+        .unwrap_or(0) as i32;
+    let dir = if step > 0 { 1 } else { -1 };
+    let mut candidate = (start + step).rem_euclid(len);
+    for _ in 0..files.len() {
+        let target = &files[candidate as usize];
+        if path_key(target) != current_key && target.is_file() {
+            return Some(target.clone());
+        }
+        candidate = (candidate + dir).rem_euclid(len);
+    }
+    None
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaunchContext {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_list: Option<Vec<PathBuf>>,
+}
+
+pub fn encode_nav_frame(files: &[PathBuf]) -> Result<Vec<u8>, String> {
+    let payload = serde_json::to_vec(files).map_err(|e| e.to_string())?;
+    if payload.is_empty() || payload.len() > MAX_NAV_PAYLOAD_BYTES {
+        return Err("导航列表超出传输大小上限".into());
+    }
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+pub fn decode_nav_frame<R: Read>(reader: &mut R) -> Option<Vec<PathBuf>> {
+    let mut length = [0u8; 4];
+    reader.read_exact(&mut length).ok()?;
+    let n = u32::from_le_bytes(length) as usize;
+    if n == 0 || n > MAX_NAV_PAYLOAD_BYTES {
+        return None;
+    }
+    let mut bytes = vec![0u8; n];
+    reader.read_exact(&mut bytes).ok()?;
+    serde_json::from_slice::<Vec<PathBuf>>(&bytes)
+        .ok()
+        .filter(|list| !list.is_empty())
+}
+
+/// Atomically writes PNG bytes via a temporary file in the destination directory,
+/// refusing to overwrite `source_video`.
+pub fn save_png_atomically(
+    dest: &Path,
+    source_video: Option<&Path>,
+    png_bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+    let dest_abs = normalize_path(dest);
+    if let Some(src) = source_video {
+        let src_abs = normalize_path(src);
+        let same_logical = same_path(&dest_abs, &src_abs);
+        let same_canonical = std::fs::canonicalize(&dest_abs)
+            .ok()
+            .zip(std::fs::canonicalize(&src_abs).ok())
+            .is_some_and(|(a, b)| same_path(&a, &b));
+        if same_logical || same_canonical {
+            return Err("不能覆盖当前预览的视频文件，请选择其他保存路径".into());
+        }
+    }
+    let parent = dest_abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径无效".to_string())?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".quickpeek-frame-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|e| format!("无法创建临时文件：{e}"))?;
+    tmp.write_all(png_bytes)
+        .map_err(|e| format!("写入 PNG 数据失败：{e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("刷新 PNG 文件失败：{e}"))?;
+    tmp.persist(&dest_abs)
+        .map_err(|e| format!("无法保存 PNG 文件：{}", e.error))?;
+    Ok(())
+}
+
+pub fn format_time(seconds: f64) -> String {
+    let total_s = if seconds.is_finite() && seconds > 0.0 {
+        seconds as u64
+    } else {
+        0
+    };
+    let hours = total_s / 3600;
+    let mins = (total_s % 3600) / 60;
+    let secs = total_s % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+pub fn format_time_ms(seconds: f64, force_hours: bool) -> String {
+    let total_ms = if seconds.is_finite() && seconds > 0.0 {
+        (seconds * 1000.0).round() as u64
+    } else {
+        0
+    };
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let hours = total_s / 3600;
+    let mins = (total_s % 3600) / 60;
+    let secs = total_s % 60;
+    if hours > 0 || force_hours {
+        format!("{hours:02}:{mins:02}:{secs:02}.{ms:03}")
+    } else {
+        format!("{mins:02}:{secs:02}.{ms:03}")
+    }
+}
+
+pub fn frame_filename(video_path: &Path, position_secs: f64) -> String {
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("frame");
+    let ts = format_time_ms(position_secs, false).replace(':', "-");
+    format!("{stem}_{ts}.png")
 }
 
 pub fn size(bytes: u64) -> String {

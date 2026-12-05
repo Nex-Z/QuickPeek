@@ -1,4 +1,4 @@
-param([string]$Exe = 'target/release/quickpeek.exe',[switch]$KeyboardOnly,[switch]$UiOnly)
+﻿param([string]$Exe = 'target/release/quickpeek.exe',[switch]$KeyboardOnly,[switch]$UiOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
@@ -87,7 +87,7 @@ foreach($file in 'readme.md','example.txt','example.rs','example.json','invalid.
         # Reader search and syntax colors are verified by test-reader.cjs.
         if($file -eq 'sample.mp4') {
             # Opening media starts playback automatically.
-            Wait-Until { ((Names $process) -join '|') -match '00:0[1-7] / 00:08' } 'Video time did not advance'
+            Wait-Until { ((Names $process) -join '|') -match '00:0[1-7](\.\d{3})? / 00:08(\.\d{3})?' } 'Video time did not advance'
             Invoke-Control $process '暂停'
             Invoke-Control $process '静音'
             Wait-Until {(Names $process) -contains '取消静音'} 'Mute state missing'
@@ -98,7 +98,7 @@ foreach($file in 'readme.md','example.txt','example.rs','example.json','invalid.
             $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'播放进度')
             $progress = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition).GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
             $progress.SetValue(4.0)
-            Wait-Until {((Names $process) -join '|') -match '00:04 / 00:08'} 'Seek failed'
+            Wait-Until {((Names $process) -join '|') -match '00:04(\.\d{3})? / 00:08(\.\d{3})?'} 'Seek failed'
             $nextFrame = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'下一帧')
             $previousFrame = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'上一帧')
             Wait-Until {$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$nextFrame).Current.IsEnabled} 'Next frame did not become available'

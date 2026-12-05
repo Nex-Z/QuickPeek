@@ -1,4 +1,4 @@
-param([string]$Exe = 'target/release/quickpeek.exe',[switch]$KeyboardOnly,[switch]$UiOnly)
+﻿param([string]$Exe = 'target/release/quickpeek.exe',[switch]$KeyboardOnly,[switch]$UiOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
@@ -69,7 +69,7 @@ foreach($case in $cases) {
             if(((Names $process) -join '|') -match '无法解码'){throw 'Image decode failed'}
             if((Names $process) -contains '适应宽度'){throw 'Image mode toolbar should be removed'}
         } else {
-            Wait-Until {((Names $process) -join '|') -match '00:0[1-9] / 00:'} 'Autoplay position did not advance'
+            Wait-Until {((Names $process) -join '|') -match '00:0[1-9](\.\d{3})? / 00:'} 'Autoplay position did not advance'
             Invoke-Control $process '暂停'
             Wait-Until {(Names $process) -contains '播放'} 'Pause failed'
             Invoke-Control $process '播放'

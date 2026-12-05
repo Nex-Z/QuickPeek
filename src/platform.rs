@@ -17,6 +17,7 @@ use windows::{
 };
 
 pub mod caption;
+pub mod clipboard;
 pub mod media;
 pub mod pdf;
 mod updates;
@@ -24,8 +25,40 @@ pub mod wheel;
 
 static PDF_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static READER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IMAGE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VIDEO_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MODAL_DIALOG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub struct ModalDialogGuard;
+impl ModalDialogGuard {
+    pub fn enter() -> Self {
+        MODAL_DIALOG_ACTIVE.store(true, Ordering::Release);
+        Self
+    }
+}
+impl Drop for ModalDialogGuard {
+    fn drop(&mut self) {
+        MODAL_DIALOG_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 pub fn reader_active(active: bool) {
     READER_ACTIVE.store(active, Ordering::Relaxed);
+}
+pub fn image_active(active: bool) {
+    IMAGE_ACTIVE.store(active, Ordering::Relaxed);
+}
+pub fn video_active(active: bool) {
+    VIDEO_ACTIVE.store(active, Ordering::Relaxed);
+}
+pub fn window_dpi_scale() -> f64 {
+    unsafe {
+        let dpi = current_window()
+            .map(|hwnd| GetDpiForWindow(hwnd))
+            .filter(|&d| d > 0)
+            .unwrap_or_else(|| GetDpiForSystem());
+        (dpi.max(96) as f64) / 96.0
+    }
 }
 pub fn content_height() -> f64 {
     unsafe {
@@ -106,7 +139,7 @@ impl FocusMonitor {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     continue;
                 }
-                let editable = focused_editable(automation.as_ref());
+                let editable = focused_editable(automation.as_ref(), explorer);
                 if GetForegroundWindow() == hwnd {
                     EDITABLE.store(editable, Ordering::Release);
                     FOCUS_WINDOW.store(hwnd.0 as isize, Ordering::Release);
@@ -119,7 +152,7 @@ impl FocusMonitor {
         Self(stop)
     }
 }
-fn focused_editable(automation: Option<&IUIAutomation>) -> bool {
+fn focused_editable(automation: Option<&IUIAutomation>, fail_closed: bool) -> bool {
     unsafe {
         automation
             .and_then(|a| a.GetFocusedElement().ok())
@@ -133,7 +166,7 @@ fn focused_editable(automation: Option<&IUIAutomation>) -> bool {
                         || class.contains("edit"),
                 )
             })
-            .unwrap_or(true)
+            .unwrap_or(fail_closed)
     }
 }
 impl Drop for FocusMonitor {
@@ -319,26 +352,44 @@ fn existing_preview_rects(exclude: HWND) -> Vec<RECT> {
     state.rects
 }
 #[cfg(feature = "gpui-preview")]
-pub fn classic_menu() -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuiMenuAction {
+    CopyImage,
+    RotateLeft,
+    RotateRight,
+    ActualPixels,
+    FitWindow,
+    Classic,
+}
+
+#[cfg(feature = "gpui-preview")]
+pub fn gpui_menu(is_image: bool) -> Option<GpuiMenuAction> {
     unsafe {
-        let Some(hwnd) = current_window() else {
-            return false;
-        };
-        let Ok(menu) = CreatePopupMenu() else {
-            return false;
-        };
+        let hwnd = current_window()?;
+        let menu = CreatePopupMenu().ok()?;
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
+        if is_image {
+            let _ = AppendMenuW(menu, MF_STRING, 10, w!("复制图片\tCtrl+C"));
+            let _ = AppendMenuW(menu, MF_STRING, 11, w!("向左旋转 90°\tL"));
+            let _ = AppendMenuW(menu, MF_STRING, 12, w!("向右旋转 90°\tR"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, 13, w!("实际大小 (100%)\t1"));
+            let _ = AppendMenuW(menu, MF_STRING, 14, w!("适应窗口\t0"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("完整预览\tEnter"));
         let choice = TrackPopupMenu(menu, TPM_RETURNCMD, point.x, point.y, Some(0), hwnd, None);
         let _ = DestroyMenu(menu);
-        choice.0 == 1
-    }
-}
-#[cfg(feature = "gpui-preview")]
-pub fn grant_foreground(pid: u32) {
-    unsafe {
-        let _ = AllowSetForegroundWindow(pid);
+        match choice.0 {
+            1 => Some(GpuiMenuAction::Classic),
+            10 => Some(GpuiMenuAction::CopyImage),
+            11 => Some(GpuiMenuAction::RotateLeft),
+            12 => Some(GpuiMenuAction::RotateRight),
+            13 => Some(GpuiMenuAction::ActualPixels),
+            14 => Some(GpuiMenuAction::FitWindow),
+            _ => None,
+        }
     }
 }
 pub fn activate_preview() {
@@ -536,15 +587,33 @@ pub fn install_keys(callback: impl Fn(u32) + 'static) -> Result<KeyboardGuard, S
                 {
                     return CallNextHookEx(None, code, w, l);
                 }
+                if MODAL_DIALOG_ACTIVE.load(Ordering::Acquire) {
+                    return CallNextHookEx(None, code, w, l);
+                }
+                let foreground = GetForegroundWindow();
                 let mut pid = 0;
-                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-                let shortcut = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
-                    && [70, 73, 82, 79, 76].contains(&event.vkCode);
-                if pid == GetCurrentProcessId()
-                    && (shortcut
-                        || [27, 32, 33, 34, 37, 39, 13, 187, 189, 107, 109].contains(&event.vkCode))
-                {
-                    let editing = is_editing(GetForegroundWindow());
+                GetWindowThreadProcessId(foreground, Some(&mut pid));
+                if pid != GetCurrentProcessId() || !is_preview_window(foreground) {
+                    return CallNextHookEx(None, code, w, l);
+                }
+                let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+                let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+                let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                let image = IMAGE_ACTIVE.load(Ordering::Relaxed);
+                let video = VIDEO_ACTIVE.load(Ordering::Relaxed);
+                let shortcut = ctrl
+                    && !alt
+                    && !shift
+                    && ([70, 73, 82, 79, 76].contains(&event.vkCode)
+                        || (image && [67, 48, 49, 96, 97].contains(&event.vkCode))
+                        || (video && [67, 83].contains(&event.vkCode)));
+                let plain = !ctrl && !alt && !shift;
+                let image_plain = image && plain && [76, 82, 48, 49, 96, 97].contains(&event.vkCode);
+                let video_plain = video && plain && [188, 190].contains(&event.vkCode);
+                let common_key =
+                    [27, 32, 33, 34, 37, 39, 13, 187, 189, 107, 109].contains(&event.vkCode);
+                if shortcut || image_plain || video_plain || common_key {
+                    let editing = is_editing(foreground);
                     trace(&format!("key {} editing={editing}", event.vkCode));
                     if shortcut || event.vkCode == 27 || !editing {
                         let repeat = KEY_DOWN.with(|down| {
@@ -616,13 +685,15 @@ pub fn reveal(path: &Path) {
 }
 
 pub fn pick_file() -> Option<PathBuf> {
+    let _modal = ModalDialogGuard::enter();
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         dialog
             .SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM)
             .ok()?;
-        dialog.Show(current_window()).ok()?;
+        let owner = current_window();
+        dialog.Show(owner).ok()?;
         let value = dialog
             .GetResult()
             .ok()?
@@ -630,6 +701,9 @@ pub fn pick_file() -> Option<PathBuf> {
             .ok()?;
         let result = value.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(value.0.cast()));
+        if let Some(hwnd) = owner {
+            let _ = SetForegroundWindow(hwnd);
+        }
         result
     }
 }
@@ -660,9 +734,149 @@ fn window_for_process(owner: u32) -> Option<HWND> {
     (!data.1.0.is_null()).then_some(data.1)
 }
 
-fn explorer_selection(foreground: HWND) -> Option<PathBuf> {
+pub fn read_nav_from_stdin() -> Option<Vec<PathBuf>> {
+    use windows::Win32::{
+        Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
+        System::Console::{GetStdHandle, STD_INPUT_HANDLE},
+    };
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE).ok()? };
+    if handle.is_invalid() || handle.0.is_null() {
+        return None;
+    }
+    let kind = unsafe { GetFileType(handle) };
+    if kind != FILE_TYPE_PIPE && kind != FILE_TYPE_DISK {
+        return None;
+    }
+    let mut stdin = std::io::stdin().lock();
+    crate::core::decode_nav_frame(&mut stdin)
+}
+
+pub fn spawn_preview(
+    classic: bool,
+    path: &Path,
+    nav_list: Option<&[PathBuf]>,
+    wait_for_pipe: bool,
+) -> Result<std::process::Child, String> {
+    use std::io::Write;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    let frame = nav_list
+        .filter(|f| !f.is_empty())
+        .and_then(|files| crate::core::encode_nav_frame(files).ok());
+    if frame.is_some() {
+        cmd.arg("--nav-stdin").stdin(std::process::Stdio::piped());
+    }
+    cmd.arg(if classic { "--classic" } else { "--preview" })
+        .arg(path);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
+    if let (Some(frame), Some(mut pipe)) = (frame, child.stdin.take()) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&frame);
+            let _ = pipe.flush();
+            drop(pipe);
+            let _ = tx.send(());
+        });
+        if wait_for_pipe {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(1500));
+        }
+    }
+    Ok(child)
+}
+
+unsafe fn shell_item_path(item: &IShellItem) -> Option<PathBuf> {
+    unsafe {
+        let value = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = value.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(value.0.cast()));
+        path
+    }
+}
+
+unsafe fn shell_item_is_file_candidate(item: &IShellItem) -> bool {
+    use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER, SFGAO_STREAM};
+    unsafe {
+        let mask = SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM;
+        let Ok(attrs) = item.GetAttributes(mask) else {
+            return false;
+        };
+        if (attrs & SFGAO_FILESYSTEM).0 == 0 {
+            return false;
+        }
+        // Zip/cab archives carry both SFGAO_FOLDER and SFGAO_STREAM; keep them, skip real folders.
+        (attrs & SFGAO_FOLDER).0 == 0 || (attrs & SFGAO_STREAM).0 != 0
+    }
+}
+
+unsafe fn folder_view_order(folder: &IFolderView2, selected: &Path) -> Option<Vec<PathBuf>> {
+    const MAX_VIEW_ITEMS: usize = 5000;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut raw = Vec::new();
+    let flags = _SVGIO(SVGIO_ALLVIEW.0 | SVGIO_FLAG_VIEWORDER.0);
+    if let Ok(items) = unsafe { folder.Items::<IShellItemArray>(flags) } {
+        let count = unsafe { items.GetCount().ok()? } as usize;
+        if count == 0 || count > MAX_VIEW_ITEMS {
+            return None;
+        }
+        raw.reserve(count);
+        for i in 0..count {
+            if (i & 63) == 63 && std::time::Instant::now() >= deadline {
+                return None;
+            }
+            let Ok(item) = (unsafe { items.GetItemAt(i as u32) }) else {
+                continue;
+            };
+            if !unsafe { shell_item_is_file_candidate(&item) } {
+                continue;
+            }
+            if let Some(path) = unsafe { shell_item_path(&item) } {
+                raw.push(path);
+            }
+        }
+        return crate::core::filter_explorer_order(selected, &raw);
+    }
+    let count = unsafe { folder.ItemCount(SVGIO_ALLVIEW).ok()? };
+    if count <= 0 || count as usize > MAX_VIEW_ITEMS {
+        return None;
+    }
+    raw.reserve(count as usize);
+    for i in 0..count {
+        if (i & 63) == 63 && std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let Ok(item) = (unsafe { folder.GetItem::<IShellItem>(i) }) else {
+            continue;
+        };
+        if !unsafe { shell_item_is_file_candidate(&item) } {
+            continue;
+        }
+        if let Some(path) = unsafe { shell_item_path(&item) } {
+            raw.push(path);
+        }
+    }
+    crate::core::filter_explorer_order(selected, &raw)
+}
+
+pub(crate) fn explorer_context(foreground: HWND) -> Option<crate::core::LaunchContext> {
     unsafe {
         let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        let mut has_tabs = false;
+        let mut active_tab = None;
+        let mut candidate =
+            FindWindowExW(Some(foreground), None, w!("ShellTabWindowClass"), None).ok();
+        while let Some(hwnd) = candidate {
+            has_tabs = true;
+            if IsWindowVisible(hwnd).as_bool() {
+                active_tab = Some(hwnd);
+                break;
+            }
+            candidate =
+                FindWindowExW(Some(foreground), Some(hwnd), w!("ShellTabWindowClass"), None).ok();
+        }
+
         for i in 0..shell.Count().ok()? {
             let Ok(dispatch) = shell.Item(&i.into()) else {
                 continue;
@@ -674,7 +888,7 @@ fn explorer_selection(foreground: HWND) -> Option<PathBuf> {
                 continue;
             }
             // Windows 11 tabs share the top-level HWND. The shell browser owns
-            // a tab-specific child; hidden tabs must never provide selection.
+            // a tab-specific child; hidden tabs must never provide selection or view order.
             if let Ok(service) = dispatch.cast::<IServiceProvider>()
                 && let Ok(tab) = service.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
                 && let Ok(tab_hwnd) = tab.GetWindow()
@@ -682,48 +896,64 @@ fn explorer_selection(foreground: HWND) -> Option<PathBuf> {
                 if !IsWindowVisible(tab_hwnd).as_bool() {
                     continue;
                 }
-                let mut active =
-                    FindWindowExW(Some(foreground), None, w!("ShellTabWindowClass"), None).ok();
-                while let Some(candidate) = active {
-                    if IsWindowVisible(candidate).as_bool() {
-                        if candidate != tab_hwnd {
-                            break;
-                        }
-                        let view = tab.QueryActiveShellView().ok()?;
-                        let folder = view.cast::<IFolderView2>().ok()?;
-                        let selection = folder.GetSelection(false).ok()?;
-                        if selection.GetCount().ok()? == 0 {
-                            return None;
-                        }
-                        let value = selection
-                            .GetItemAt(0)
-                            .ok()?
-                            .GetDisplayName(SIGDN_FILESYSPATH)
-                            .ok()?;
-                        let path = value.to_string().ok().map(PathBuf::from);
-                        CoTaskMemFree(Some(value.0.cast()));
-                        return path;
-                    }
-                    active = FindWindowExW(
-                        Some(foreground),
-                        Some(candidate),
-                        w!("ShellTabWindowClass"),
-                        None,
-                    )
-                    .ok();
-                }
-                if active.is_some() {
+                if has_tabs && active_tab != Some(tab_hwnd) {
                     continue;
                 }
+                let view = tab.QueryActiveShellView().ok()?;
+                let folder = view.cast::<IFolderView2>().ok()?;
+                let selection = folder.GetSelection(false).ok()?;
+                if selection.GetCount().ok()? == 0 {
+                    return None;
+                }
+                let selected_item = selection.GetItemAt(0).ok()?;
+                let selected = shell_item_path(&selected_item)?;
+                let nav_list = if shell_item_is_file_candidate(&selected_item) {
+                    folder_view_order(&folder, &selected)
+                } else {
+                    None
+                };
+                return Some(crate::core::LaunchContext {
+                    path: selected,
+                    nav_list,
+                });
+            }
+            if has_tabs {
+                continue;
             }
             let document = browser.Document().ok()?;
             let folder = document.cast::<IShellFolderViewDual>().ok()?;
-            let selected = folder.SelectedItems().ok()?;
-            if selected.Count().ok()? == 0 {
+            let selected_items = folder.SelectedItems().ok()?;
+            if selected_items.Count().ok()? == 0 {
                 return None;
             }
-            let item = selected.Item(&0i32.into()).ok()?;
-            return item.Path().ok().map(|p| PathBuf::from(p.to_string()));
+            let item = selected_items.Item(&0i32.into()).ok()?;
+            let selected = PathBuf::from(item.Path().ok()?.to_string());
+            let selected_is_folder = item.IsFolder().is_ok_and(|v| v.as_bool());
+            let nav_list = if selected_is_folder {
+                None
+            } else {
+                folder.Folder().ok().and_then(|f| {
+                    let items = f.Items().ok()?;
+                    let count = items.Count().ok()?;
+                    if count <= 0 || count > 5000 {
+                        return None;
+                    }
+                    let mut raw = Vec::with_capacity(count as usize);
+                    for idx in 0..count {
+                        if let Ok(entry) = items.Item(&idx.into())
+                            && !entry.IsFolder().is_ok_and(|v| v.as_bool())
+                            && let Ok(path) = entry.Path()
+                        {
+                            raw.push(PathBuf::from(path.to_string()));
+                        }
+                    }
+                    crate::core::filter_explorer_order(&selected, &raw)
+                })
+            };
+            return Some(crate::core::LaunchContext {
+                path: selected,
+                nav_list,
+            });
         }
         None
     }
@@ -904,6 +1134,7 @@ fn selection_worker(requests: std::sync::mpsc::Receiver<isize>) {
             let mut standby = standby_worker();
             #[cfg(feature = "gpui-preview")]
             let mut used = false;
+            #[allow(clippy::while_let_loop)]
             loop {
                 #[cfg(feature = "gpui-preview")]
                 let target = if used {
@@ -931,26 +1162,26 @@ fn selection_worker(requests: std::sync::mpsc::Receiver<isize>) {
                 let Ok(target) = requests.recv() else { break };
                 trace("preview request");
                 let hwnd = HWND(target as *mut _);
-                if GetForegroundWindow() != hwnd || focused_editable(automation.as_ref()) {
+                if GetForegroundWindow() != hwnd || focused_editable(automation.as_ref(), true) {
                     continue;
                 }
-                let mut path = explorer_selection(hwnd);
-                if path.is_none() {
+                let mut context = explorer_context(hwnd);
+                if context.is_none() {
                     std::thread::sleep(std::time::Duration::from_millis(25));
-                    if GetForegroundWindow() == hwnd && !focused_editable(automation.as_ref()) {
-                        path = explorer_selection(hwnd);
+                    if GetForegroundWindow() == hwnd && !focused_editable(automation.as_ref(), true) {
+                        context = explorer_context(hwnd);
                     }
                 }
-                let Some(path) = path else {
+                let Some(context) = context else {
                     continue;
                 };
                 if GetForegroundWindow() != hwnd {
                     continue;
                 }
                 #[cfg(feature = "gpui-preview")]
-                if crate::gpui_preview::supports(&path) {
+                if crate::gpui_preview::supports(&context.path) {
                     trace("selection ready");
-                    use std::{io::Write, os::windows::ffi::OsStrExt};
+                    use std::io::Write;
                     if standby
                         .as_mut()
                         .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
@@ -960,16 +1191,15 @@ fn selection_worker(requests: std::sync::mpsc::Receiver<isize>) {
                     let standby_idle = standby
                         .as_ref()
                         .is_some_and(|child| window_for_process(child.id()).is_none());
-                    if standby_idle {
+                    if standby_idle && let Ok(payload) = serde_json::to_vec(&context) {
                         let sent = standby.as_mut().is_some_and(|child| {
                             let _ = AllowSetForegroundWindow(child.id());
                             let Some(pipe) = child.stdin.as_mut() else {
                                 return false;
                             };
-                            let mut frame = vec![0; 4];
-                            frame.extend(path.as_os_str().encode_wide().flat_map(u16::to_le_bytes));
-                            let len = (frame.len() - 4) as u32;
-                            frame[..4].copy_from_slice(&len.to_le_bytes());
+                            let mut frame = Vec::with_capacity(4 + payload.len());
+                            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                            frame.extend_from_slice(&payload);
                             pipe.write_all(&frame).is_ok()
                         });
                         if !sent {
@@ -981,11 +1211,7 @@ fn selection_worker(requests: std::sync::mpsc::Receiver<isize>) {
                         }
                     }
                 }
-                if let Ok(exe) = std::env::current_exe()
-                    && let Ok(child) = Command::new(exe).arg("--preview").arg(path).spawn()
-                {
-                    let _ = AllowSetForegroundWindow(child.id());
-                }
+                let _ = spawn_preview(false, &context.path, context.nav_list.as_deref(), false);
             }
         }
         CoUninitialize();
@@ -1133,5 +1359,190 @@ mod window_bounds_tests {
         let (x2, y2, _, _) = cascade_preview(area, 920, 640, 40, &[first, second]);
         assert_eq!((x2, y2), (580, 280));
         assert!(x2 + w <= area.right && y2 + h <= area.bottom);
+    }
+}
+
+#[cfg(test)]
+mod explorer_live_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::{
+        Win32::UI::Shell::{
+            EBO_NAVIGATEONCE, ExplorerBrowser, FOLDERSETTINGS, FVM_DETAILS, IExplorerBrowser,
+            PropertiesSystem::PSGetPropertyKeyFromName, SBSP_ABSOLUTE, SHCreateItemFromParsingName,
+            SORTDIRECTION,
+        },
+        core::PCWSTR,
+    };
+
+    fn pump_messages(duration: Duration) {
+        let end = Instant::now() + duration;
+        let mut msg = MSG::default();
+        while Instant::now() < end {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn real_shell_folder_view_follows_non_alphabetical_sort_and_rejects_missing_selection() {
+        let dir = tempfile::Builder::new()
+            .prefix("quickpeek-shellview-test-")
+            .tempdir()
+            .unwrap();
+        let a = dir.path().join("a_small.txt");
+        let b = dir.path().join("b_mid.txt");
+        let c = dir.path().join("c_large.txt");
+        let sub = dir.path().join("z_folder");
+        let skip = dir.path().join("d_unknown.bin");
+        let missing = dir.path().join("not-in-view.txt");
+        std::fs::write(&a, vec![b'a'; 16]).unwrap();
+        std::fs::write(&b, vec![b'b'; 2048]).unwrap();
+        std::fs::write(&c, vec![b'c'; 65_536]).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&skip, b"bin").unwrap();
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert!(hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE);
+            let host = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                640,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden host window");
+            struct HostGuard(HWND, Option<IExplorerBrowser>);
+            impl Drop for HostGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        if let Some(eb) = self.1.take() {
+                            let _ = eb.Destroy();
+                        }
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+
+            let eb: IExplorerBrowser =
+                CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)
+                    .expect("create ExplorerBrowser");
+            let guard = HostGuard(host, Some(eb.clone()));
+            let _ = eb.SetOptions(EBO_NAVIGATEONCE);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 480,
+            };
+            let fs = FOLDERSETTINGS {
+                ViewMode: FVM_DETAILS.0 as u32,
+                fFlags: 0,
+            };
+            eb.Initialize(host, &rect, Some(&fs))
+                .expect("Initialize ExplorerBrowser");
+
+            let dir_h = HSTRING::from(dir.path().as_os_str());
+            let dir_item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(dir_h.as_ptr()), None)
+                    .expect("SHCreateItemFromParsingName");
+            eb.BrowseToObject(&dir_item, SBSP_ABSOLUTE)
+                .expect("BrowseToObject");
+
+            let folder_view: IFolderView2 = {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                loop {
+                    pump_messages(Duration::from_millis(50));
+                    if let Ok(fv) = eb.GetCurrentView::<IFolderView2>()
+                        && fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0) >= 5
+                    {
+                        break fv;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "ExplorerBrowser IFolderView2 did not finish populating items"
+                    );
+                }
+            };
+
+            // 1. Sort by Size Descending (non-alphabetical: c_large -> b_mid -> a_small),
+            //    verifying real IFolderView2::Items(SVGIO_ALLVIEW | SVGIO_FLAG_VIEWORDER)
+            //    skips z_folder and d_unknown.bin and keeps exact visual order.
+            let mut size_key = Default::default();
+            PSGetPropertyKeyFromName(w!("System.Size"), &mut size_key).expect("System.Size key");
+            folder_view
+                .SetSortColumns(&[SORTCOLUMN {
+                    propkey: size_key,
+                    direction: SORTDIRECTION(-1),
+                }])
+                .expect("SetSortColumns Size DESC");
+
+            let expected_size_desc = vec![
+                crate::core::strip_verbatim_prefix(&c),
+                crate::core::strip_verbatim_prefix(&b),
+                crate::core::strip_verbatim_prefix(&a),
+            ];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                pump_messages(Duration::from_millis(50));
+                if folder_view_order(&folder_view, &b).as_ref() == Some(&expected_size_desc) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    panic!(
+                        "Expected size-descending view order {expected_size_desc:?}, got {:?}",
+                        folder_view_order(&folder_view, &b)
+                    );
+                }
+            }
+
+            // Missing selected item MUST be rejected (returns None for safe fallback).
+            assert!(folder_view_order(&folder_view, &missing).is_none());
+
+            // 2. Flip to Name Ascending (a_small -> b_mid -> c_large) and verify live tracking.
+            let mut name_key = Default::default();
+            PSGetPropertyKeyFromName(w!("System.ItemNameDisplay"), &mut name_key)
+                .expect("System.ItemNameDisplay key");
+            folder_view
+                .SetSortColumns(&[SORTCOLUMN {
+                    propkey: name_key,
+                    direction: SORTDIRECTION(1),
+                }])
+                .expect("SetSortColumns Name ASC");
+
+            let expected_name_asc = vec![
+                crate::core::strip_verbatim_prefix(&a),
+                crate::core::strip_verbatim_prefix(&b),
+                crate::core::strip_verbatim_prefix(&c),
+            ];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                pump_messages(Duration::from_millis(50));
+                if folder_view_order(&folder_view, &b).as_ref() == Some(&expected_name_asc) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    panic!(
+                        "Expected name-ascending view order {expected_name_asc:?}, got {:?}",
+                        folder_view_order(&folder_view, &b)
+                    );
+                }
+            }
+
+            drop(guard);
+        }
     }
 }

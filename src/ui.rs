@@ -3,17 +3,25 @@ use crate::{
     core::{self, Document, Kind},
     platform::{self, media::Player},
 };
+use quickpeek::image_decode::{self, ImageScaleMode, Rotation};
 use std::{path::PathBuf, sync::Arc};
 use windows_reactor::*;
 
-pub fn run(path: Option<PathBuf>) -> Result<(), String> {
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunInput {
+    pub path: Option<PathBuf>,
+    pub nav_list: Option<Vec<PathBuf>>,
+}
+
+pub fn run(path: Option<PathBuf>, nav_list: Option<Vec<PathBuf>>) -> Result<(), String> {
     platform::prepare_preview();
-    App::run_component::<Preview>(path).map_err(|e| e.to_string())
+    App::run_component::<Preview>(RunInput { path, nav_list }).map_err(|e| e.to_string())
 }
 
 struct Preview {
     path: Option<PathBuf>,
     files: Vec<PathBuf>,
+    explorer_order: Option<Vec<PathBuf>>,
     document: Option<Document>,
     error: String,
     generation: u64,
@@ -23,6 +31,12 @@ struct Preview {
     page: usize,
     pages: usize,
     zoom: f64,
+    image_rotation: Rotation,
+    image_scale_mode: ImageScaleMode,
+    rotated_image: Option<(Arc<[u8]>, u32, u32)>,
+    image_status: String,
+    image_status_seq: u64,
+    image_task: Option<ComponentTask>,
     info: bool,
     pinned: bool,
     muted: bool,
@@ -34,7 +48,10 @@ struct Preview {
     wheel: Option<platform::wheel::WheelGuard>,
     player: Option<Player>,
     frame_error: String,
+    frame_status: String,
+    frame_status_seq: u64,
     frame_task: Option<ComponentTask>,
+    capture_task: Option<ComponentTask>,
     position: f64,
     duration: f64,
     volume: f64,
@@ -58,6 +75,13 @@ enum Msg {
     Next(i32),
     Page(i32),
     Zoom(f64),
+    CopyImage,
+    ImageCopied(u64, Result<(), String>),
+    RotateImage(bool),
+    ImageRotated(u64, Rotation, Result<(Arc<[u8]>, u32, u32), String>),
+    ImageActual,
+    ImageFit,
+    ClearImageStatus(u64),
     Info,
     Pin,
     Mute,
@@ -78,6 +102,10 @@ enum Msg {
     Play,
     StepFrame(bool),
     PreviousFrame(u64, Result<Option<f64>, String>),
+    CaptureFrame(bool),
+    FrameCaptured(u64, bool, Result<platform::media::CapturedFrame, String>),
+    ClearFrameStatus(u64),
+    MediaEvent,
     Seek(f64),
     Volume(f64),
     Tick(u64),
@@ -85,18 +113,17 @@ enum Msg {
 
 impl Preview {
     fn load(&mut self, path: PathBuf, c: &ComponentContext<Self>) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        // WinRT accepts ordinary absolute paths; remove the Win32 extended prefix.
-        let value = path.to_string_lossy();
-        let path = if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
-            PathBuf::from(format!("\\\\{unc}"))
-        } else {
-            PathBuf::from(value.strip_prefix("\\\\?\\").unwrap_or(&value))
-        };
+        let path = core::normalize_path(&path);
         if let Some(task) = self.task.take() {
             task.cancel();
         }
         if let Some(task) = self.frame_task.take() {
+            task.cancel();
+        }
+        if let Some(task) = self.capture_task.take() {
+            task.cancel();
+        }
+        if let Some(task) = self.image_task.take() {
             task.cancel();
         }
         self.reader_expected = core::detect(&path).web_reader() && !path.is_dir();
@@ -107,11 +134,14 @@ impl Preview {
         platform::wheel::image_zoom(false);
         platform::pdf_active(false);
         platform::reader_active(false);
+        platform::image_active(false);
+        platform::video_active(false);
         // Late initialization of the old WebView must not replace the new reader.
         self.member_listener = Default::default();
         self.reader = Default::default();
         self.player = None;
         self.frame_error.clear();
+        self.frame_status.clear();
         self.position = 0.0;
         self.rate = 1.0;
         self.duration = 0.0;
@@ -122,6 +152,10 @@ impl Preview {
         self.query.clear();
         self.search_open = false;
         self.zoom = 1.0;
+        self.image_rotation = Rotation::Deg0;
+        self.image_scale_mode = ImageScaleMode::Fit;
+        self.rotated_image = None;
+        self.image_status.clear();
         self.raw = false;
         let generation = self.generation;
         self.task = Some(c.spawn_background(move |cancel| {
@@ -140,21 +174,27 @@ impl Preview {
     fn button(&self, text: &str, msg: Msg, c: &ViewContext<Self>) -> View {
         Button::new().on_click(c.message(msg)).content(text)
     }
-    fn file_index(&self) -> usize {
-        self.path
-            .as_ref()
-            .and_then(|p| self.files.iter().position(|f| f == p))
-            .unwrap_or(0)
+    fn media_bottom_reserve(&self) -> f64 {
+        let is_video = self.kind() == Kind::Video;
+        let compact = platform::content_width(self.info) < if is_video { 780.0 } else { 520.0 };
+        let has_feedback = !self.frame_error.is_empty() || !self.frame_status.is_empty();
+        match (compact, has_feedback) {
+            (true, true) => 144.0,
+            (true, false) => 124.0,
+            (false, true) => 112.0,
+            (false, false) => 88.0,
+        }
     }
 }
 
 impl Component for Preview {
-    type Input = Option<PathBuf>;
+    type Input = RunInput;
     type Message = Msg;
     fn create(input: &Self::Input, c: &ComponentContext<Self>) -> Self {
         let mut app = Self {
             path: None,
             files: Vec::new(),
+            explorer_order: None,
             document: None,
             error: String::new(),
             generation: 0,
@@ -164,6 +204,12 @@ impl Component for Preview {
             page: 0,
             pages: 1,
             zoom: 1.0,
+            image_rotation: Rotation::Deg0,
+            image_scale_mode: ImageScaleMode::Fit,
+            rotated_image: None,
+            image_status: String::new(),
+            image_status_seq: 0,
+            image_task: None,
             info: false,
             query: String::new(),
             raw: false,
@@ -172,7 +218,10 @@ impl Component for Preview {
             wheel: None,
             player: None,
             frame_error: String::new(),
+            frame_status: String::new(),
+            frame_status_seq: 0,
             frame_task: None,
+            capture_task: None,
             position: 0.0,
             duration: 0.0,
             volume: 0.8,
@@ -186,8 +235,17 @@ impl Component for Preview {
             reader: Default::default(),
             member_listener: Default::default(),
         };
-        if let Some(path) = input {
-            app.load(path.clone(), c);
+        if let Some(path) = &input.path {
+            let normalized = core::normalize_path(path);
+            if let Some(order) = input
+                .nav_list
+                .as_deref()
+                .and_then(|list| core::filter_explorer_order(&normalized, list))
+            {
+                app.files = order.clone();
+                app.explorer_order = Some(order);
+            }
+            app.load(normalized, c);
         }
         c.spawn_background(|_| {
             std::thread::sleep(std::time::Duration::from_millis(120));
@@ -201,8 +259,12 @@ impl Component for Preview {
                 platform::activate_preview();
                 platform::set_window_icon();
                 let pin_sender = c.sender();
-                if let Err(e) = platform::caption::install(move || {
-                    pin_sender.send(Msg::CaptionLayout);
+                if let Err(e) = platform::caption::install(move |event| {
+                    let msg = match event {
+                        platform::caption::WindowEvent::Layout => Msg::CaptionLayout,
+                        platform::caption::WindowEvent::Media => Msg::MediaEvent,
+                    };
+                    pin_sender.send(msg);
                 }) {
                     self.error = e;
                 }
@@ -256,16 +318,26 @@ impl Component for Preview {
                     self.error = e.to_string();
                 }
             }
-            Msg::Browse(path) => self.load(path, c),
+            Msg::Browse(path) => {
+                self.explorer_order = None;
+                self.files.clear();
+                self.load(path, c);
+            }
             Msg::Open => {
                 if let Some(path) = platform::pick_file() {
+                    self.explorer_order = None;
+                    self.files.clear();
                     self.load(path, c)
                 }
             }
-            Msg::FilesLoaded(g, files) if g == self.generation => self.files = files,
+            Msg::FilesLoaded(g, files) if g == self.generation && self.explorer_order.is_none() => {
+                self.files = files;
+            }
             Msg::Loaded(g, result) if g == self.generation => {
                 self.loading = false;
-                if let Some(path) = self.path.clone() {
+                if self.explorer_order.is_none()
+                    && let Some(path) = self.path.clone()
+                {
                     self.task = Some(c.spawn_background(move |cancel| {
                         Msg::FilesLoaded(
                             g,
@@ -287,6 +359,8 @@ impl Component for Preview {
                         .div_ceil(core::PAGE_LINES)
                         .max(1);
                         platform::wheel::image_zoom(doc.kind == Kind::Image);
+                        platform::image_active(doc.kind == Kind::Image);
+                        platform::video_active(doc.kind == Kind::Video);
                         self.document = Some(doc);
                         if let Err(e) = self.navigate_reader() {
                             self.error = e;
@@ -315,11 +389,10 @@ impl Component for Preview {
                 }
             }
             Msg::Next(step) => {
-                if !self.files.is_empty() {
-                    let index = (self.file_index() as i32 + step)
-                        .rem_euclid(self.files.len() as i32)
-                        as usize;
-                    self.load(self.files[index].clone(), c);
+                if let Some(current) = self.path.as_deref()
+                    && let Some(next) = core::step_navigation(&self.files, current, step)
+                {
+                    self.load(next, c);
                 }
             }
             Msg::ReaderReady(g, result) if g == self.generation => {
@@ -337,7 +410,109 @@ impl Component for Preview {
                     self.page = next;
                 }
             }
-            Msg::Zoom(delta) => self.zoom = (self.zoom + delta).clamp(0.1, 8.0),
+            Msg::Zoom(delta) => {
+                if self.kind() == Kind::Image
+                    && let Some((_, w, h)) = self.document.as_ref().and_then(|d| d.image.as_ref())
+                {
+                    let geom = image_decode::compute_image_geometry(
+                        (*w, *h),
+                        self.image_rotation,
+                        (platform::content_width(self.info), platform::content_height()),
+                        platform::window_dpi_scale(),
+                        self.image_scale_mode,
+                        false,
+                    );
+                    let current = (geom.physical_percent / 100.0).max(0.01);
+                    let factor = (delta * 1.2).clamp(-1.5, 1.5).exp();
+                    self.image_scale_mode =
+                        ImageScaleMode::Custom((current * factor).clamp(0.05, 16.0));
+                } else {
+                    self.zoom = (self.zoom + delta).clamp(0.1, 8.0);
+                }
+            }
+            Msg::ImageActual if self.kind() == Kind::Image => {
+                self.image_scale_mode = ImageScaleMode::ActualPixels;
+            }
+            Msg::ImageFit if self.kind() == Kind::Image => {
+                self.image_scale_mode = ImageScaleMode::Fit;
+            }
+            Msg::RotateImage(clockwise) if self.kind() == Kind::Image => {
+                let next_rot = if clockwise {
+                    self.image_rotation.rotate_right()
+                } else {
+                    self.image_rotation.rotate_left()
+                };
+                self.image_rotation = next_rot;
+                if let Some(task) = self.image_task.take() {
+                    task.cancel();
+                }
+                if next_rot == Rotation::Deg0 {
+                    self.rotated_image = None;
+                } else if let Some(path) = self.path.clone() {
+                    let generation = self.generation;
+                    self.image_task = Some(c.spawn_background(move |_| {
+                        Msg::ImageRotated(
+                            generation,
+                            next_rot,
+                            image_decode::decode_and_rotate_png(&path, next_rot),
+                        )
+                    }));
+                }
+            }
+            Msg::ImageRotated(g, rot, result)
+                if g == self.generation && rot == self.image_rotation =>
+            {
+                self.image_task = None;
+                match result {
+                    Ok(data) => self.rotated_image = Some(data),
+                    Err(err) => {
+                        self.image_status_seq += 1;
+                        let seq = self.image_status_seq;
+                        self.image_status = format!("旋转失败：{err}");
+                        c.spawn_background(move |_| {
+                            std::thread::sleep(std::time::Duration::from_millis(3200));
+                            Msg::ClearImageStatus(seq)
+                        });
+                    }
+                }
+            }
+            Msg::CopyImage if self.kind() == Kind::Image => {
+                if let Some(path) = self.path.clone() {
+                    let generation = self.generation;
+                    let rotation = self.image_rotation;
+                    c.spawn_background(move |_| {
+                        let res = image_decode::decode_rgba(&path)
+                            .and_then(|(rgba, w, h)| {
+                                image_decode::rotate_rgba(&rgba, w, h, rotation)
+                            })
+                            .and_then(|(rgba, w, h)| {
+                                platform::clipboard::copy_rgba_image(&rgba, w, h)
+                            });
+                        Msg::ImageCopied(generation, res)
+                    });
+                }
+            }
+            Msg::ImageCopied(g, result) if g == self.generation => {
+                self.image_status_seq += 1;
+                let seq = self.image_status_seq;
+                let ms = match result {
+                    Ok(()) => {
+                        self.image_status = "已复制图片".into();
+                        1800
+                    }
+                    Err(err) => {
+                        self.image_status = format!("复制失败：{err}");
+                        3200
+                    }
+                };
+                c.spawn_background(move |_| {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    Msg::ClearImageStatus(seq)
+                });
+            }
+            Msg::ClearImageStatus(seq) if seq == self.image_status_seq => {
+                self.image_status.clear();
+            }
             Msg::Info => self.info = !self.info,
             Msg::Raw => {
                 if let Some(reader) = self.reader.borrow().as_ref() {
@@ -349,7 +524,12 @@ impl Component for Preview {
                     self.raw = !self.raw;
                 }
             }
-            Msg::CaptionLayout => {}
+            Msg::CaptionLayout => {
+                let reserve = self.media_bottom_reserve();
+                if let Some(p) = &self.player {
+                    p.resize(self.info, reserve);
+                }
+            }
             Msg::Find => {
                 if let Some(reader) = self.reader.borrow().as_ref() {
                     self.search_open = true;
@@ -404,6 +584,15 @@ impl Component for Preview {
                     27 | 32 => Msg::Close,
                     33 => Msg::Page(-1),
                     34 => Msg::Page(1),
+                    0x10043 if self.kind() == Kind::Image => Msg::CopyImage,
+                    0x10043 if self.kind() == Kind::Video => Msg::CaptureFrame(false),
+                    0x10053 if self.kind() == Kind::Video => Msg::CaptureFrame(true),
+                    188 if self.kind() == Kind::Video => Msg::StepFrame(false),
+                    190 if self.kind() == Kind::Video => Msg::StepFrame(true),
+                    76 if self.kind() == Kind::Image => Msg::RotateImage(false),
+                    82 if self.kind() == Kind::Image => Msg::RotateImage(true),
+                    49 | 97 | 0x10031 | 0x10061 if self.kind() == Kind::Image => Msg::ImageActual,
+                    48 | 96 | 0x10030 | 0x10060 if self.kind() == Kind::Image => Msg::ImageFit,
                     0x10046 => Msg::Find,
                     0x10049 => Msg::Info,
                     0x10052 => Msg::Raw,
@@ -434,17 +623,21 @@ impl Component for Preview {
             }
             Msg::Play => {
                 self.frame_error.clear();
+                self.frame_status.clear();
                 if let Some(task) = self.frame_task.take() {
                     task.cancel();
                 }
-                if let Some(p) = &mut self.player
-                    && let Err(e) = p.toggle()
-                {
-                    self.error = e
+                if let Some(p) = &mut self.player {
+                    if let Err(e) = p.toggle() {
+                        self.error = e;
+                    } else {
+                        (self.position, self.duration) = p.progress();
+                    }
                 }
             }
             Msg::StepFrame(forward) if self.kind() == Kind::Video && self.frame_task.is_none() => {
                 self.frame_error.clear();
+                self.frame_status.clear();
                 if let Some(p) = &mut self.player
                     && p.can_step()
                 {
@@ -455,6 +648,7 @@ impl Component for Preview {
                     } else if let Some(path) = self.path.clone() {
                         match p.pause_for_step() {
                             Ok(position) => {
+                                self.position = position;
                                 let generation = self.generation;
                                 self.frame_task = Some(c.spawn_background(move |cancel| {
                                     Msg::PreviousFrame(
@@ -481,14 +675,141 @@ impl Component for Preview {
                             .is_some_and(|p| p.seek(position).is_err())
                         {
                             self.frame_error = "无法定位上一帧".into();
+                        } else {
+                            self.position = position;
                         }
                     }
                     Ok(None) => {}
                     Err(_) => self.frame_error = "无法定位上一帧".into(),
                 }
             }
+            Msg::CaptureFrame(save_to_file)
+                if self.kind() == Kind::Video && self.capture_task.is_none() =>
+            {
+                self.frame_error.clear();
+                if let Some(path) = self.path.clone() {
+                    let position = self
+                        .player
+                        .as_ref()
+                        .map(|p| p.progress().0)
+                        .unwrap_or(self.position);
+                    self.position = position;
+                    self.frame_status = if save_to_file {
+                        "正在提取当前帧…".into()
+                    } else {
+                        "正在复制当前帧…".into()
+                    };
+                    let generation = self.generation;
+                    self.capture_task = Some(c.spawn_background(move |cancel| {
+                        Msg::FrameCaptured(
+                            generation,
+                            save_to_file,
+                            platform::media::capture_frame(&path, position, || {
+                                cancel.is_cancelled()
+                            }),
+                        )
+                    }));
+                }
+            }
+            Msg::FrameCaptured(generation, save_to_file, result)
+                if generation == self.generation =>
+            {
+                self.capture_task = None;
+                match result {
+                    Ok(frame) => {
+                        if save_to_file {
+                            self.frame_status.clear();
+                            let default_name = self
+                                .path
+                                .as_deref()
+                                .map(|p| core::frame_filename(p, frame.timestamp_secs))
+                                .unwrap_or_else(|| "frame.png".into());
+                            let default_dir =
+                                self.path.as_deref().and_then(|p| p.parent());
+                            match quickpeek::image_decode::encode_png(
+                                &frame.rgba,
+                                frame.width,
+                                frame.height,
+                            ) {
+                                Ok(png) => match platform::clipboard::save_png_dialog(
+                                    default_dir,
+                                    &default_name,
+                                ) {
+                                    Ok(Some(dest)) => match core::save_png_atomically(
+                                        &dest,
+                                        self.path.as_deref(),
+                                        &png,
+                                    ) {
+                                        Ok(()) => {
+                                            self.frame_status_seq += 1;
+                                            let seq = self.frame_status_seq;
+                                            self.frame_status = format!(
+                                                "已保存当前帧 ({}×{})",
+                                                frame.width, frame.height
+                                            );
+                                            c.spawn_background(move |_| {
+                                                std::thread::sleep(
+                                                    std::time::Duration::from_millis(2500),
+                                                );
+                                                Msg::ClearFrameStatus(seq)
+                                            });
+                                        }
+                                        Err(e) => {
+                                            self.frame_error = e;
+                                        }
+                                    },
+                                    Ok(None) => {}
+                                    Err(e) => self.frame_error = e,
+                                },
+                                Err(e) => self.frame_error = format!("编码 PNG 失败：{e}"),
+                            }
+                        } else {
+                            match platform::clipboard::copy_rgba_image(
+                                &frame.rgba,
+                                frame.width,
+                                frame.height,
+                            ) {
+                                Ok(()) => {
+                                    self.frame_status_seq += 1;
+                                    let seq = self.frame_status_seq;
+                                    self.frame_status = format!(
+                                        "已复制当前帧 ({}×{})",
+                                        frame.width, frame.height
+                                    );
+                                    c.spawn_background(move |_| {
+                                        std::thread::sleep(std::time::Duration::from_millis(
+                                            2500,
+                                        ));
+                                        Msg::ClearFrameStatus(seq)
+                                    });
+                                }
+                                Err(e) => {
+                                    self.frame_status.clear();
+                                    self.frame_error = format!("复制当前帧失败：{e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.frame_status.clear();
+                        self.frame_error = format!("捕获当前帧失败：{e}");
+                    }
+                }
+            }
+            Msg::ClearFrameStatus(seq) if seq == self.frame_status_seq => {
+                self.frame_status.clear();
+            }
+            Msg::MediaEvent => {
+                if let Some(p) = &mut self.player {
+                    if let Err(error) = p.refresh_state() {
+                        self.error = error;
+                    }
+                    (self.position, self.duration) = p.progress();
+                }
+            }
             Msg::Seek(value) => {
                 self.frame_error.clear();
+                self.frame_status.clear();
                 if let Some(task) = self.frame_task.take() {
                     task.cancel();
                 }
@@ -507,15 +828,18 @@ impl Component for Preview {
                 }
             }
             Msg::Tick(generation) if generation == self.generation => {
+                let is_video = self.kind() == Kind::Video;
+                let bottom_reserve = self.media_bottom_reserve();
                 if let Some(p) = &mut self.player {
                     if let Err(error) = p.refresh_state() {
                         self.error = error;
                     }
-                    p.resize(self.info);
+                    p.resize(self.info, bottom_reserve);
                     (self.position, self.duration) = p.progress();
+                    let interval_ms = if is_video && !p.paused { 100 } else { 250 };
                     c.spawn_background(move |cancel| {
                         if !cancel.is_cancelled() {
-                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
                         }
                         Msg::Tick(generation)
                     });
@@ -859,47 +1183,146 @@ impl Preview {
                 }))
             }
             Kind::Image => {
-                let Some((bytes, width, height)) = &doc.image else {
+                let Some((orig_bytes, orig_width, orig_height)) = &doc.image else {
                     return self.center("图片无法解码", ink);
                 };
-                let image = Image::new().source_data(EncodedImage::new(bytes.clone()));
+                let (bytes, eff_rot) = if self.image_rotation != Rotation::Deg0
+                    && let Some((rot_bytes, _, _)) = &self.rotated_image
+                {
+                    (rot_bytes.clone(), self.image_rotation)
+                } else {
+                    (orig_bytes.clone(), Rotation::Deg0)
+                };
                 let available_width = platform::content_width(self.info);
                 let available_height = platform::content_height();
-                let scale = (available_width / *width as f64)
-                    .min(available_height / *height as f64)
-                    .min(1.0);
-                let image = image
+                let dpi_scale = platform::window_dpi_scale();
+                let geom = image_decode::compute_image_geometry(
+                    (*orig_width, *orig_height),
+                    eff_rot,
+                    (available_width, available_height),
+                    dpi_scale,
+                    self.image_scale_mode,
+                    false,
+                );
+                let image = Image::new()
+                    .source_data(EncodedImage::new(bytes))
                     .stretch(Stretch::Uniform)
-                    .automation_name(format!("图片 · {:.0}%", scale * self.zoom * 100.0))
+                    .automation_name(format!("图片 · {:.0}%", geom.physical_percent))
                     .on_failed(c.message(Msg::Error(
                         "图片无法解码，文件可能损坏或当前系统不支持此格式".into(),
                     )));
-                ScrollViewer::new()
+                let viewer = ScrollViewer::new()
                     .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
                     .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                    .content(
-                        image
-                            .width(*width as f64 * scale * self.zoom)
-                            .height(*height as f64 * scale * self.zoom),
-                    )
+                    .content(image.width(geom.logical_w).height(geom.logical_h));
+
+                let white = Color::rgb(235, 238, 245);
+                let accent_text = Color::rgb(144, 205, 244);
+                let icon_btn = |symbol, label: &str, tip: &str, msg| {
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .width(36.0)
+                        .height(32.0)
+                        .resource_overrides(button_colors(white))
+                        .automation_name(label)
+                        .on_click(c.message(msg))
+                        .content(SymbolIcon::new().symbol(symbol))
+                        .tooltip(tip)
+                };
+                let text_btn = |text: &str, label: &str, tip: &str, active: bool, msg| {
+                    Border::new()
+                        .corner_radius(6.0)
+                        .background(if active {
+                            Color::rgb(43, 108, 176)
+                        } else {
+                            Color::argb(0, 0, 0, 0)
+                        })
+                        .content(
+                            Button::new()
+                                .style(ButtonStyle::Subtle)
+                                .height(32.0)
+                                .resource_overrides(button_colors(white))
+                                .automation_name(label)
+                                .on_click(c.message(msg))
+                                .content(text)
+                                .tooltip(tip),
+                        )
+                };
+                let mut bar_items: Vec<View> = vec![
+                    icon_btn(Symbol::Copy, "复制图片", "复制图片 (Ctrl+C)", Msg::CopyImage),
+                    icon_btn(
+                        Symbol::Undo,
+                        "向左旋转",
+                        "向左旋转 90° (L)",
+                        Msg::RotateImage(false),
+                    ),
+                    icon_btn(
+                        Symbol::Redo,
+                        "向右旋转",
+                        "向右旋转 90° (R)",
+                        Msg::RotateImage(true),
+                    ),
+                    text_btn(
+                        "100%",
+                        "实际大小 100%",
+                        "实际大小 100% (1)",
+                        self.image_scale_mode == ImageScaleMode::ActualPixels,
+                        Msg::ImageActual,
+                    ),
+                    text_btn(
+                        "适应",
+                        "适应窗口",
+                        "适应窗口 (0)",
+                        self.image_scale_mode == ImageScaleMode::Fit,
+                        Msg::ImageFit,
+                    ),
+                    TextBlock::new()
+                        .margin(Thickness::xy(6.0, 0.0))
+                        .text(format!("{:.0}%", geom.physical_percent))
+                        .foreground(Color::rgb(184, 194, 209))
+                        .font_size(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .into(),
+                ];
+                if !self.image_status.is_empty() {
+                    bar_items.push(
+                        TextBlock::new()
+                            .margin(Thickness::xy(4.0, 0.0))
+                            .text(&self.image_status)
+                            .foreground(accent_text)
+                            .font_size(12.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .into(),
+                    );
+                }
+                let pill = Border::new()
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .margin(Thickness::xy(16.0, 14.0))
+                    .padding(Thickness::xy(8.0, 4.0))
+                    .corner_radius(10.0)
+                    .background(Color::argb(220, 28, 32, 40))
+                    .content(row(bar_items, 2.0));
+                Grid::new().children((viewer, pill))
             }
             Kind::Video | Kind::Audio => {
                 let playing = self.player.as_ref().is_some_and(|p| !p.paused);
                 let white = Color::rgb(235, 238, 245);
-                let icon = |symbol, label: &str, msg| {
+                let icon = |symbol, label: &str, tip: &str, msg| {
                     Button::new()
                         .style(ButtonStyle::Subtle)
-                        .width(48.0)
+                        .width(40.0)
                         .height(36.0)
                         .resource_overrides(button_colors(white))
                         .automation_name(label)
                         .on_click(c.message(msg))
                         .content(SymbolIcon::new().symbol(symbol))
-                        .tooltip(label)
+                        .tooltip(tip)
                 };
                 let video = doc.kind == Kind::Video;
                 let mut playback = vec![icon(
                     if playing { Symbol::Pause } else { Symbol::Play },
+                    if playing { "暂停" } else { "播放" },
                     if playing { "暂停" } else { "播放" },
                     Msg::Play,
                 )];
@@ -907,26 +1330,100 @@ impl Preview {
                     let can_step = self.duration > 0.0
                         && self.frame_task.is_none()
                         && self.player.as_ref().is_some_and(Player::can_step);
-                    for (symbol, label, forward) in [
-                        (Symbol::Previous, "上一帧", false),
-                        (Symbol::Next, "下一帧", true),
+                    for (symbol, label, tip, forward) in [
+                        (Symbol::Previous, "上一帧", "上一帧 (,)", false),
+                        (Symbol::Next, "下一帧", "下一帧 (.)", true),
                     ] {
                         playback.push(
                             Button::new()
                                 .style(ButtonStyle::Subtle)
-                                .width(48.0)
+                                .width(40.0)
                                 .height(36.0)
                                 .resource_overrides(button_colors(white))
                                 .automation_name(label)
                                 .is_enabled(can_step)
                                 .on_click(c.message(Msg::StepFrame(forward)))
                                 .content(SymbolIcon::new().symbol(symbol))
-                                .tooltip(label),
+                                .tooltip(tip),
                         );
                     }
                 }
+                let time_text = if video {
+                    let force_hours = self.duration >= 3600.0 || self.position >= 3600.0;
+                    format!(
+                        "{} / {}",
+                        core::format_time_ms(self.position, force_hours),
+                        core::format_time_ms(self.duration, force_hours)
+                    )
+                } else {
+                    format!(
+                        "{} / {}",
+                        core::format_time(self.position),
+                        core::format_time(self.duration)
+                    )
+                };
                 let compact =
-                    platform::content_width(self.info) < if video { 685.0 } else { 520.0 };
+                    platform::content_width(self.info) < if video { 780.0 } else { 520.0 };
+                let mut right_controls: Vec<View> = vec![
+                    icon(
+                        if self.muted || self.volume == 0.0 {
+                            Symbol::Mute
+                        } else {
+                            Symbol::Volume
+                        },
+                        if self.muted { "取消静音" } else { "静音" },
+                        if self.muted { "取消静音" } else { "静音" },
+                        Msg::Mute,
+                    ),
+                    Slider::new()
+                        .width(72.0)
+                        .minimum(0.0)
+                        .maximum(1.0)
+                        .value(if self.muted { 0.0 } else { self.volume })
+                        .automation_name("音量")
+                        .on_value_changed(c.callback(Msg::Volume))
+                        .into(),
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .width(48.0)
+                        .resource_overrides(button_colors(white))
+                        .automation_name("播放速度")
+                        .on_click(c.message(Msg::Rate))
+                        .content(format!("{:.1}×", self.rate)),
+                ];
+                if video {
+                    let can_capture = self.capture_task.is_none() && self.player.is_some();
+                    right_controls.push(
+                        Button::new()
+                            .style(ButtonStyle::Subtle)
+                            .width(38.0)
+                            .height(36.0)
+                            .resource_overrides(button_colors(white))
+                            .automation_name("复制当前帧")
+                            .is_enabled(can_capture)
+                            .on_click(c.message(Msg::CaptureFrame(false)))
+                            .content(SymbolIcon::new().symbol(Symbol::Copy))
+                            .tooltip("复制当前帧 (Ctrl+C)"),
+                    );
+                    right_controls.push(
+                        Button::new()
+                            .style(ButtonStyle::Subtle)
+                            .width(38.0)
+                            .height(36.0)
+                            .resource_overrides(button_colors(white))
+                            .automation_name("保存当前帧")
+                            .is_enabled(can_capture)
+                            .on_click(c.message(Msg::CaptureFrame(true)))
+                            .content(SymbolIcon::new().symbol(Symbol::Save))
+                            .tooltip("保存当前帧为 PNG (Ctrl+S)"),
+                    );
+                }
+                right_controls.push(icon(
+                    Symbol::FullScreen,
+                    "最大化或还原",
+                    "最大化或还原",
+                    Msg::Maximize,
+                ));
                 let controls = Grid::new()
                     .rows(if compact {
                         vec![GridLength::Auto, GridLength::Auto]
@@ -943,14 +1440,14 @@ impl Preview {
                         row(playback, 2.0),
                         TextBlock::new()
                             .grid_column(1)
-                            .margin(Thickness::xy(12.0, 0.0))
-                            .text(format!("{} / {}", time(self.position), time(self.duration)))
+                            .margin(Thickness::xy(10.0, 0.0))
+                            .text(time_text)
                             .foreground(white)
                             .font_size(12.0)
                             .vertical_alignment(VerticalAlignment::Center),
                         Slider::new()
                             .grid_column(2)
-                            .margin(Thickness::xy(10.0, 0.0))
+                            .margin(Thickness::xy(8.0, 0.0))
                             .minimum(0.0)
                             .maximum(self.duration.max(1.0))
                             .value(self.position)
@@ -960,37 +1457,15 @@ impl Preview {
                             .grid_row(if compact { 1 } else { 0 })
                             .grid_column(if compact { 0 } else { 3 })
                             .grid_column_span(if compact { 4 } else { 1 })
-                            .children((row(
-                                vec![
-                                    icon(
-                                        if self.muted || self.volume == 0.0 {
-                                            Symbol::Mute
-                                        } else {
-                                            Symbol::Volume
-                                        },
-                                        if self.muted { "取消静音" } else { "静音" },
-                                        Msg::Mute,
-                                    ),
-                                    Slider::new()
-                                        .width(76.0)
-                                        .minimum(0.0)
-                                        .maximum(1.0)
-                                        .value(if self.muted { 0.0 } else { self.volume })
-                                        .automation_name("音量")
-                                        .on_value_changed(c.callback(Msg::Volume))
-                                        .into(),
-                                    Button::new()
-                                        .style(ButtonStyle::Subtle)
-                                        .width(50.0)
-                                        .resource_overrides(button_colors(white))
-                                        .automation_name("播放速度")
-                                        .on_click(c.message(Msg::Rate))
-                                        .content(format!("{:.1}×", self.rate)),
-                                    icon(Symbol::FullScreen, "最大化或还原", Msg::Maximize),
-                                ],
-                                4.0,
-                            ),)),
+                            .children((row(right_controls, 2.0),)),
                     ));
+                let feedback = if !self.frame_error.is_empty() {
+                    Some((&self.frame_error, Color::rgb(254, 178, 178)))
+                } else if !self.frame_status.is_empty() {
+                    Some((&self.frame_status, Color::rgb(144, 205, 244)))
+                } else {
+                    None
+                };
                 Border::new().background(Color::rgb(12, 13, 16)).content(
                     Border::new()
                         .vertical_alignment(VerticalAlignment::Bottom)
@@ -998,13 +1473,17 @@ impl Preview {
                         .padding(Thickness::xy(12.0, 8.0))
                         .corner_radius(12.0)
                         .background(Color::rgb(36, 38, 44))
-                        .content(if self.frame_error.is_empty() {
-                            controls
-                        } else {
+                        .content(if let Some((text, color)) = feedback {
                             StackPanel::new().children((
                                 controls,
-                                TextBlock::new().text(&self.frame_error).foreground(white),
+                                TextBlock::new()
+                                    .margin(Thickness::new(4.0, 4.0, 0.0, 0.0))
+                                    .text(text)
+                                    .font_size(12.0)
+                                    .foreground(color),
                             ))
+                        } else {
+                            controls
                         }),
                 )
             }
@@ -1158,11 +1637,6 @@ impl Preview {
                     ),
             ))
     }
-}
-
-fn time(seconds: f64) -> String {
-    let s = seconds.max(0.0) as u64;
-    format!("{:02}:{:02}", s / 60, s % 60)
 }
 
 fn markdown(text: &str, zoom: f64, ink: Color, path: Option<&std::path::Path>) -> Vec<View> {

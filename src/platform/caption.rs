@@ -7,6 +7,7 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
+#[cfg(feature = "gpui-preview")]
 pub const LIGHT_BACKGROUND: u32 = 0xf2f2f8;
 pub const HEIGHT: f32 = 32.;
 pub const BUTTON_WIDTH: f32 = 46.;
@@ -15,8 +16,17 @@ pub const ICON_LEFT: f32 = 16.;
 pub const TEXT_LEFT: f32 = 46.;
 pub const TEXT_SIZE: f32 = 12.;
 
+pub const WM_MEDIA_EVENT: u32 = WM_APP + 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowEvent {
+    Layout,
+    Media,
+}
+
 const ID: usize = 0x5150;
-thread_local! { static CHANGED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) }; }
+type WindowCallback = Box<dyn Fn(WindowEvent)>;
+thread_local! { static CHANGED: RefCell<Option<WindowCallback>> = const { RefCell::new(None) }; }
 
 // WinUI TitleBar reserves 48 DIPs for dragging and currently treats the physical
 // RightInset (three 46-DIP caption buttons) as DIPs. Compensate for both so our
@@ -30,7 +40,7 @@ pub fn right_compensation() -> f64 {
     };
     48.0 + f64::from(3. * BUTTON_WIDTH) * (dpi as f64 / 96.0 - 1.0)
 }
-pub fn install(changed: impl Fn() + 'static) -> Result<(), String> {
+pub fn install(changed: impl Fn(WindowEvent) + 'static) -> Result<(), String> {
     let hwnd = super::current_window().ok_or("预览窗口未就绪")?;
     CHANGED.with(|c| *c.borrow_mut() = Some(Box::new(changed)));
     if unsafe { SetWindowSubclass(hwnd, Some(procedure), ID, 0) }.as_bool() {
@@ -48,11 +58,19 @@ unsafe extern "system" fn procedure(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        if msg == WM_MEDIA_EVENT {
+            CHANGED.with(|c| {
+                if let Some(c) = c.borrow().as_ref() {
+                    c(WindowEvent::Media);
+                }
+            });
+            return LRESULT(0);
+        }
         let result = DefSubclassProc(hwnd, msg, w, l);
         if msg == WM_DPICHANGED || msg == WM_SIZE {
             CHANGED.with(|c| {
                 if let Some(c) = c.borrow().as_ref() {
-                    c();
+                    c(WindowEvent::Layout);
                 }
             });
         }

@@ -8,9 +8,9 @@ if (!$env:GPUI_FXC_PATH -and !(Get-Command fxc.exe -ErrorAction SilentlyContinue
     $env:GPUI_FXC_PATH = $fxc.FullName
 }
 if (-not $SkipBuild) {
-    cargo test
+    cargo test --locked
     if ($LASTEXITCODE) { throw 'Tests failed' }
-    cargo clippy --all-targets -- -D warnings
+    cargo clippy --locked --all-targets -- -D warnings
     if ($LASTEXITCODE) { throw 'Clippy failed' }
     cargo build --release --locked
     if ($LASTEXITCODE) { throw 'Release build failed' }

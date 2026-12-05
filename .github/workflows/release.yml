@@ -1,0 +1,75 @@
+name: Windows release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check version and tools
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected vX.Y.Z' }
+          $version = $tag.Substring(1)
+          $project = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($project.packages[0].version -ne $version -or
+              (Get-Content scripts/installer.iss -First 1) -ne ('#define AppVersion "' + $version + '"')) {
+            throw 'Tag, Cargo and installer versions must match'
+          }
+          rustup default stable
+          rustup component add clippy
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --version=6.4.3 -y
+          }
+          if (!(Test-Path $iscc)) { throw 'Inno Setup 6 missing' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+      - name: Test, lint and package Windows x64
+        shell: pwsh
+        run: |
+          ./scripts/package.ps1
+          & $env:ISCC /Qp scripts/installer.iss
+          if ($LASTEXITCODE) { throw 'Installer build failed' }
+      - name: Verify assets and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:GITHUB_REF_NAME
+          $base = "QuickPeek-$($tag.Substring(1))-windows-x64"
+          $files = @("dist/$base-setup.exe", "dist/$base.zip")
+          $files | ForEach-Object {
+            "$((Get-FileHash $_).Hash.ToLowerInvariant())  $(Split-Path $_ -Leaf)"
+          } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          $files += 'dist/SHA256SUMS.txt'
+          $existing = gh release list --limit 100 --json tagName,isDraft | ConvertFrom-Json |
+            ForEach-Object { $_ } | Where-Object tagName -eq $tag
+          if ($existing -and !$existing.isDraft) { throw 'Release already published' }
+          if (!$existing) {
+            $notes = "docs/releases/$tag.md"
+            $options = if (Test-Path $notes) { '--notes-file', $notes } else { '--generate-notes' }
+            gh release create $tag --verify-tag --draft --title "QuickPeek $tag" @options
+          }
+          gh release upload $tag @files --clobber
+          $release = gh release view $tag --json assets
+          $assets = ($release | ConvertFrom-Json).assets
+          foreach ($file in $files) {
+            $asset = $assets | Where-Object name -eq (Split-Path $file -Leaf)
+            if ($asset.digest -ne "sha256:$((Get-FileHash $file).Hash)") { throw "Digest mismatch for $file" }
+          }
+          gh release edit $tag --draft=false

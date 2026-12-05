@@ -3,10 +3,13 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, list, prelude::*, px, rgb,
     size,
 };
-use quickpeek::core::{self, Kind};
+use quickpeek::{
+    core::{self, Kind},
+    image_decode::{self, ImageScaleMode, Rotation},
+};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    sync::Arc,
 };
 
 pub fn supports(path: &Path) -> bool {
@@ -24,21 +27,51 @@ pub fn supports(path: &Path) -> bool {
 use super::platform::caption::{self, HEIGHT as TITLE_HEIGHT};
 
 struct Picture {
-    width: f32,
-    height: f32,
-    zoom: f32,
+    src_width: u32,
+    src_height: u32,
+    rotation: Rotation,
+    scale_mode: ImageScaleMode,
     center: (f32, f32),
     drag: Option<gpui::Point<gpui::Pixels>>,
+    decoded_rgba: Option<(Arc<[u8]>, u32, u32)>,
+    rotated_render: Option<Arc<gpui::RenderImage>>,
 }
 
 impl Picture {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            src_width: width.max(1),
+            src_height: height.max(1),
+            rotation: Rotation::Deg0,
+            scale_mode: ImageScaleMode::Fit,
+            center: (0.5, 0.5),
+            drag: None,
+            decoded_rgba: None,
+            rotated_render: None,
+        }
+    }
+
+    fn geometry(&self, window: &Window) -> image_decode::ImageGeometry {
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width) as f64;
+        let vh = (f32::from(viewport.height) - TITLE_HEIGHT).max(1.) as f64;
+        image_decode::compute_image_geometry(
+            (self.src_width, self.src_height),
+            self.rotation,
+            (vw, vh),
+            window.scale_factor() as f64,
+            self.scale_mode,
+            true,
+        )
+    }
+
     fn rect(&self, window: &Window) -> (f32, f32, f32, f32) {
         let viewport = window.viewport_size();
         let vw = f32::from(viewport.width);
         let vh = (f32::from(viewport.height) - TITLE_HEIGHT).max(1.);
-        let scale = (vw / self.width).min(vh / self.height) * self.zoom;
-        let w = self.width * scale;
-        let h = self.height * scale;
+        let geom = self.geometry(window);
+        let w = geom.logical_w as f32;
+        let h = geom.logical_h as f32;
         let axis = |v: f32, s: f32, c: f32| {
             if s <= v {
                 (v - s) / 2.
@@ -48,26 +81,64 @@ impl Picture {
         };
         (axis(vw, w, self.center.0), axis(vh, h, self.center.1), w, h)
     }
+
     fn zoom_at(&mut self, window: &Window, at: gpui::Point<gpui::Pixels>, factor: f32) {
         let (x, y, w, h) = self.rect(window);
         if w <= 0. || h <= 0. {
             return;
         }
-        let next = (self.zoom * factor).clamp(0.1, 16.);
-        let ratio = next / self.zoom;
+        let geom = self.geometry(window);
+        let current_phys = (geom.physical_percent / 100.0).max(0.01);
+        let next_phys = (current_phys * factor as f64).clamp(0.05, 16.0);
+        let ratio = (next_phys / current_phys) as f32;
         let (mx, my) = (f32::from(at.x), f32::from(at.y) - TITLE_HEIGHT);
         let viewport = window.viewport_size();
         self.center = (
             (mx - x) / w + (f32::from(viewport.width) / 2. - mx) / (w * ratio),
             (my - y) / h + ((f32::from(viewport.height) - TITLE_HEIGHT) / 2. - my) / (h * ratio),
         );
-        self.zoom = next;
+        self.scale_mode = ImageScaleMode::Custom(next_phys);
+    }
+
+    fn zoom_center(&mut self, window: &Window, factor: f32) {
+        let viewport = window.viewport_size();
+        let center = gpui::point(
+            viewport.width / 2.,
+            px((f32::from(viewport.height) + TITLE_HEIGHT) / 2.),
+        );
+        self.zoom_at(window, center, factor);
+    }
+
+    fn set_actual_pixels(&mut self) {
+        self.scale_mode = ImageScaleMode::ActualPixels;
+        self.center = (0.5, 0.5);
+        self.drag = None;
+    }
+
+    fn set_fit(&mut self) {
+        self.scale_mode = ImageScaleMode::Fit;
+        self.center = (0.5, 0.5);
+        self.drag = None;
+    }
+
+    fn ensure_decoded(&mut self, path: &Path) -> Result<(Arc<[u8]>, u32, u32), String> {
+        if let Some(cached) = &self.decoded_rgba {
+            return Ok(cached.clone());
+        }
+        let (rgba, w, h) = image_decode::decode_rgba(path)?;
+        let entry = (Arc::<[u8]>::from(rgba), w, h);
+        self.decoded_rgba = Some(entry.clone());
+        Ok(entry)
     }
 }
 struct Reader {
     path: PathBuf,
+    nav_files: Option<Vec<PathBuf>>,
+    has_explorer_order: bool,
     focus: FocusHandle,
     image: Option<Picture>,
+    image_toast: Option<String>,
+    toast_seq: u64,
     pinned: bool,
     text: String,
     starts: Vec<usize>,
@@ -80,6 +151,112 @@ impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = if let Some(pic) = &self.image {
             let (x, y, w, h) = pic.rect(window);
+            let geom = pic.geometry(window);
+            let is_actual = pic.scale_mode == ImageScaleMode::ActualPixels;
+            let is_fit = pic.scale_mode == ImageScaleMode::Fit;
+            let source: gpui::ImageSource = if let Some(render) = &pic.rotated_render {
+                render.clone().into()
+            } else {
+                self.path.clone().into()
+            };
+            let pill_btn = |id: &'static str, label: &'static str, active: bool| {
+                div()
+                    .id(id)
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .font_family("Segoe UI")
+                    .text_size(px(12.))
+                    .text_color(rgb(if active { 0xffffff } else { 0xe6ebf5 }))
+                    .bg(if active {
+                        gpui::rgba(0x2b6cb0ff)
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .hover(move |s| {
+                        s.bg(if active {
+                            gpui::rgba(0x3182ceff)
+                        } else {
+                            gpui::rgba(0xffffff22)
+                        })
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(label)
+            };
+            let mut pill = div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(10.))
+                .bg(gpui::rgba(0x1c2028d8))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    pill_btn("img-copy", "复制", false).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            this.copy_image(cx);
+                        },
+                    )),
+                )
+                .child(
+                    pill_btn("img-rot-l", "左旋", false).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            this.rotate_image(false, window, cx);
+                        },
+                    )),
+                )
+                .child(
+                    pill_btn("img-rot-r", "右旋", false).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            this.rotate_image(true, window, cx);
+                        },
+                    )),
+                )
+                .child(
+                    pill_btn("img-100", "100%", is_actual).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            if let Some(pic) = &mut this.image {
+                                pic.set_actual_pixels();
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    pill_btn("img-fit", "适应", is_fit).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            if let Some(pic) = &mut this.image {
+                                pic.set_fit();
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .font_family("Segoe UI")
+                        .text_size(px(11.))
+                        .text_color(rgb(0xb8c2d1))
+                        .child(format!("{:.0}%", geom.physical_percent)),
+                );
+            if let Some(toast) = &self.image_toast {
+                pill = pill.child(
+                    div()
+                        .px(px(6.))
+                        .font_family("Segoe UI")
+                        .text_size(px(11.))
+                        .text_color(rgb(0x90cdf4))
+                        .child(toast.clone()),
+                );
+            }
             div()
                 .relative()
                 .size_full()
@@ -125,12 +302,22 @@ impl Render for Reader {
                     }
                 }))
                 .child(
-                    img(self.path.clone())
+                    img(source)
                         .absolute()
                         .left(px(x))
                         .top(px(y))
                         .w(px(w))
                         .h(px(h)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(14.))
+                        .flex()
+                        .justify_center()
+                        .child(pill),
                 )
                 .into_any_element()
         } else {
@@ -297,9 +484,45 @@ impl Render for Reader {
                     .min_h_0()
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        let mods = e.keystroke.modifiers;
+                        let plain = !mods.control && !mods.alt && !mods.shift && !mods.platform;
+                        let ctrl_only = mods.control && !mods.alt && !mods.shift && !mods.platform;
                         match e.keystroke.key.as_str() {
-                            "escape" | "space" if !e.is_held => window.remove_window(),
-                            "pagedown" | "pageup" if this.image.is_none() => {
+                            "escape" | "space" if plain && !e.is_held => window.remove_window(),
+                            "left" if plain => this.step_file(-1, window, cx),
+                            "right" if plain => this.step_file(1, window, cx),
+                            "c" if ctrl_only && this.image.is_some() => this.copy_image(cx),
+                            "l" if plain && this.image.is_some() => {
+                                this.rotate_image(false, window, cx)
+                            }
+                            "r" if plain && this.image.is_some() => {
+                                this.rotate_image(true, window, cx)
+                            }
+                            "1" if (plain || ctrl_only) && this.image.is_some() => {
+                                if let Some(pic) = &mut this.image {
+                                    pic.set_actual_pixels();
+                                    cx.notify();
+                                }
+                            }
+                            "0" if (plain || ctrl_only) && this.image.is_some() => {
+                                if let Some(pic) = &mut this.image {
+                                    pic.set_fit();
+                                    cx.notify();
+                                }
+                            }
+                            "+" | "=" if (plain || ctrl_only) && this.image.is_some() => {
+                                if let Some(pic) = &mut this.image {
+                                    pic.zoom_center(window, 1.15);
+                                    cx.notify();
+                                }
+                            }
+                            "-" if (plain || ctrl_only) && this.image.is_some() => {
+                                if let Some(pic) = &mut this.image {
+                                    pic.zoom_center(window, 1.0 / 1.15);
+                                    cx.notify();
+                                }
+                            }
+                            "pagedown" | "pageup" if plain && this.image.is_none() => {
                                 let height = this.rows.viewport_bounds().size.height;
                                 this.rows.scroll_by(if e.keystroke.key == "pagedown" {
                                     height
@@ -308,15 +531,38 @@ impl Render for Reader {
                                 });
                                 cx.notify();
                             }
-                            "enter" => this.classic(cx),
+                            "enter" if plain => this.handoff_classic(this.path.clone(), window, cx),
                             _ => {}
                         }
                     }))
                     .on_mouse_down(
                         gpui::MouseButton::Right,
-                        cx.listener(|this, _, _, cx| {
-                            if super::platform::classic_menu() {
-                                this.classic(cx);
+                        cx.listener(|this, _, window, cx| {
+                            use super::platform::GpuiMenuAction;
+                            match super::platform::gpui_menu(this.image.is_some()) {
+                                Some(GpuiMenuAction::Classic) => {
+                                    this.handoff_classic(this.path.clone(), window, cx);
+                                }
+                                Some(GpuiMenuAction::CopyImage) => this.copy_image(cx),
+                                Some(GpuiMenuAction::RotateLeft) => {
+                                    this.rotate_image(false, window, cx);
+                                }
+                                Some(GpuiMenuAction::RotateRight) => {
+                                    this.rotate_image(true, window, cx);
+                                }
+                                Some(GpuiMenuAction::ActualPixels) => {
+                                    if let Some(pic) = &mut this.image {
+                                        pic.set_actual_pixels();
+                                        cx.notify();
+                                    }
+                                }
+                                Some(GpuiMenuAction::FitWindow) => {
+                                    if let Some(pic) = &mut this.image {
+                                        pic.set_fit();
+                                        cx.notify();
+                                    }
+                                }
+                                None => {}
                             }
                         }),
                     )
@@ -421,32 +667,187 @@ impl Reader {
     }
 }
 impl Reader {
-    fn classic(&mut self, cx: &mut Context<Self>) {
-        match std::env::current_exe()
-            .and_then(|exe| Command::new(exe).arg("--classic").arg(&self.path).spawn())
-        {
-            Ok(_) => cx.quit(),
+    fn show_toast(&mut self, text: impl Into<String>, ms: u64, cx: &mut Context<Self>) {
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.image_toast = Some(text.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(ms))
+                .await;
+            let _ = this.update(cx, |reader, cx| {
+                if reader.toast_seq == seq {
+                    reader.image_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_image(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        let Some(pic) = &mut self.image else {
+            return;
+        };
+        let rotation = pic.rotation;
+        let result = pic
+            .ensure_decoded(&path)
+            .and_then(|(rgba, w, h)| image_decode::rotate_rgba(&rgba, w, h, rotation))
+            .and_then(|(rgba, w, h)| super::platform::clipboard::copy_rgba_image(&rgba, w, h));
+        match result {
+            Ok(()) => self.show_toast("已复制图片", 1800, cx),
+            Err(err) => self.show_toast(format!("复制失败：{err}"), 3200, cx),
+        }
+    }
+
+    fn rotate_image(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        let Some(pic) = &mut self.image else {
+            return;
+        };
+        let next_rot = if clockwise {
+            pic.rotation.rotate_right()
+        } else {
+            pic.rotation.rotate_left()
+        };
+        if next_rot == Rotation::Deg0 {
+            if let Some(old) = pic.rotated_render.take() {
+                cx.drop_image(old, Some(window));
+            }
+            pic.rotation = Rotation::Deg0;
+            pic.center = (0.5, 0.5);
+            pic.drag = None;
+            cx.notify();
+            return;
+        }
+        let built = pic
+            .ensure_decoded(&path)
+            .and_then(|(rgba, w, h)| image_decode::rotate_rgba(&rgba, w, h, next_rot))
+            .and_then(|(rgba, w, h)| {
+                let bgra = image_decode::rgba_to_bgra(&rgba);
+                let buffer = image::RgbaImage::from_raw(w, h, bgra)
+                    .ok_or_else(|| "无法构建旋转后的图像缓冲区".to_string())?;
+                Ok(Arc::new(gpui::RenderImage::new([image::Frame::new(
+                    buffer,
+                )])))
+            });
+        match built {
+            Ok(render) => {
+                if let Some(old) = pic.rotated_render.replace(render) {
+                    cx.drop_image(old, Some(window));
+                }
+                pic.rotation = next_rot;
+                pic.center = (0.5, 0.5);
+                pic.drag = None;
+                cx.notify();
+            }
+            Err(err) => self.show_toast(format!("旋转失败：{err}"), 3200, cx),
+        }
+    }
+
+    fn ensure_nav_files(&mut self) -> &[PathBuf] {
+        if self.nav_files.is_none() {
+            self.nav_files = Some(core::siblings(&self.path));
+        }
+        self.nav_files.as_deref().unwrap_or(&[])
+    }
+
+    fn step_file(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.path.clone();
+        let next = {
+            let files = self.ensure_nav_files();
+            core::step_navigation(files, &current, step)
+        };
+        let Some(next) = next else {
+            return;
+        };
+        if !supports(&next) {
+            self.handoff_classic(next, window, cx);
+            return;
+        }
+        if let Err(err) = self.switch_in_place(next, window, cx) {
+            self.notice = err;
+            cx.notify();
+        }
+    }
+
+    fn switch_in_place(
+        &mut self,
+        next: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let path = core::normalize_path(&next);
+        let kind = core::detect(&path);
+        let new_image = if kind == Kind::Image {
+            let (width, height) = image::image_dimensions(&path).map_err(|e| e.to_string())?;
+            Some(Picture::new(width, height))
+        } else {
+            None
+        };
+        let (text, notice) = if kind == Kind::Image {
+            (String::new(), String::new())
+        } else {
+            let doc = core::load_for_gpui(&path)?;
+            (doc.text, doc.notice)
+        };
+        if let Some(old_pic) = self.image.take() {
+            if let Some(old_render) = old_pic.rotated_render {
+                cx.drop_image(old_render, Some(window));
+            }
+            gpui::ImageSource::from(self.path.clone()).remove_asset(cx);
+        }
+        let mut starts = vec![0];
+        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+        let title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        window.set_window_title(&title);
+        self.path = path;
+        self.image = new_image;
+        self.image_toast = None;
+        self.text = text;
+        self.rows = ListState::new(starts.len(), ListAlignment::Top, px(160.));
+        self.starts = starts;
+        self.notice = notice;
+        self.thumb_grab = None;
+        cx.notify();
+        Ok(())
+    }
+
+    fn handoff_classic(&mut self, target: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let nav = if self.has_explorer_order {
+            self.nav_files.as_deref()
+        } else {
+            None
+        };
+        match super::platform::spawn_preview(true, &target, nav, true) {
+            Ok(_) => window.remove_window(),
             Err(e) => {
-                self.notice = e.to_string();
+                self.notice = e;
                 cx.notify();
             }
         }
     }
 }
 
-fn open(cx: &mut App, path: PathBuf) -> Result<(), String> {
+fn open(cx: &mut App, launch: core::LaunchContext) -> Result<(), String> {
     super::platform::trace("reader received");
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let path = core::normalize_path(&launch.path);
+    let has_explorer_order = launch.nav_list.is_some();
+    let nav_files = launch
+        .nav_list
+        .as_deref()
+        .and_then(|list| core::filter_explorer_order(&path, list));
+    let has_explorer_order = has_explorer_order && nav_files.is_some();
     let kind = core::detect(&path);
     let image = if kind == Kind::Image {
         let (width, height) = image::image_dimensions(&path).map_err(|e| e.to_string())?;
-        Some(Picture {
-            width: width as f32,
-            height: height as f32,
-            zoom: 1.,
-            center: (0.5, 0.5),
-            drag: None,
-        })
+        Some(Picture::new(width, height))
     } else {
         None
     };
@@ -486,10 +887,15 @@ fn open(cx: &mut App, path: PathBuf) -> Result<(), String> {
         },
         move |window, cx| {
             cx.new(|cx| {
-                if image.is_some() {
-                    let asset = gpui::ImageSource::from(path.clone());
-                    cx.on_release(move |_, cx| asset.remove_asset(cx)).detach();
-                }
+                cx.on_release(|this: &mut Reader, cx| {
+                    if let Some(pic) = this.image.take() {
+                        if let Some(render) = pic.rotated_render {
+                            cx.drop_image(render, None);
+                        }
+                        gpui::ImageSource::from(this.path.clone()).remove_asset(cx);
+                    }
+                })
+                .detach();
                 let focus = cx.focus_handle();
                 window.focus(&focus);
                 // The broker has granted foreground permission. GPUI's Windows
@@ -497,8 +903,12 @@ fn open(cx: &mut App, path: PathBuf) -> Result<(), String> {
                 super::platform::present_reader();
                 Reader {
                     path,
+                    nav_files,
+                    has_explorer_order,
                     focus,
                     image,
+                    image_toast: None,
+                    toast_seq: 0,
                     pinned: false,
                     thumb_grab: None,
                     text,
@@ -529,41 +939,35 @@ fn open(cx: &mut App, path: PathBuf) -> Result<(), String> {
     }
 }
 
-fn open_or_quit(cx: &mut App, path: PathBuf) {
-    if let Err(e) = open(cx, path) {
+fn open_or_quit(cx: &mut App, launch: core::LaunchContext) {
+    if let Err(e) = open(cx, launch) {
         super::platform::show_error(&e);
         cx.quit();
     }
 }
 
-pub fn run(path: PathBuf) -> Result<(), String> {
-    Application::new().run(move |cx| open_or_quit(cx, path));
+pub fn run(launch: core::LaunchContext) -> Result<(), String> {
+    Application::new().run(move |cx| open_or_quit(cx, launch));
     Ok(())
 }
 
-fn next_path() -> Option<PathBuf> {
-    use std::{io::Read, os::windows::ffi::OsStringExt};
+fn next_launch() -> Option<core::LaunchContext> {
+    use std::io::Read;
     let mut pipe = std::io::stdin().lock();
     let mut length = [0; 4];
     pipe.read_exact(&mut length).ok()?;
     let n = u32::from_le_bytes(length) as usize;
-    if n == 0 || n > 65536 || !n.is_multiple_of(2) {
+    if n == 0 || n > 16 * 1024 * 1024 {
         return None;
     }
     let mut bytes = vec![0; n];
     pipe.read_exact(&mut bytes).ok()?;
-    let wide = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes(*b))
-        .collect::<Vec<_>>();
-    Some(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub fn standby() {
     let app = Application::new();
-    let Some(first) = next_path() else { return };
+    let Some(first) = next_launch() else { return };
     app.run(move |cx| {
         // GPUI's Windows backend exits its message loop when its last window closes.
         let anchor = cx.open_window(
@@ -588,18 +992,24 @@ pub fn standby() {
         }
         cx.spawn(async move |cx| {
             loop {
-                let path = cx.background_executor().spawn(async { next_path() }).await;
-                let Some(path) = path else { break };
+                let launch = cx
+                    .background_executor()
+                    .spawn(async { next_launch() })
+                    .await;
+                let Some(launch) = launch else { break };
                 if cx
                     .update(|cx| {
                         if cx.windows().len() == 1 {
-                            if let Err(e) = open(cx, path) {
+                            if let Err(e) = open(cx, launch) {
                                 super::platform::show_error(&e)
                             }
-                        } else if let Ok(exe) = std::env::current_exe()
-                            && let Ok(child) = Command::new(exe).arg("--preview").arg(path).spawn()
-                        {
-                            super::platform::grant_foreground(child.id());
+                        } else {
+                            let _ = super::platform::spawn_preview(
+                                false,
+                                &launch.path,
+                                launch.nav_list.as_deref(),
+                                false,
+                            );
                         }
                     })
                     .is_err()
