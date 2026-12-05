@@ -100,22 +100,21 @@ fn tar_targz_and_tgz_detection_listing_and_extraction() {
     std::fs::write(src.join("folder/sub/note.txt"), b"QuickPeek").unwrap();
     std::fs::write(src.join("folder/中文说明.txt"), "你好").unwrap();
 
-    let tar_exe = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/tar.exe");
-    let cases = [
-        ("sample.tar", vec!["-cf", "sample.tar", "-C", "src", "folder"]),
-        ("sample.tar.gz", vec!["-czf", "sample.tar.gz", "-C", "src", "."]),
-        ("sample.tgz", vec!["-czf", "sample.tgz", "-C", "src", "folder"]),
-    ];
+    // Windows tar can fail to encode Chinese filenames under a Western code page.
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append_dir_all("folder", src.join("folder")).unwrap();
+    let plain = builder.into_inner().unwrap();
+    let mut gzip = flate2::read::GzEncoder::new(plain.as_slice(), flate2::Compression::default());
+    let mut compressed = Vec::new();
+    std::io::Read::read_to_end(&mut gzip, &mut compressed).unwrap();
 
-    for (name, args) in cases {
-        let status = std::process::Command::new(&tar_exe)
-            .current_dir(root.path())
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(status.success(), "create {name}");
-
+    for (name, bytes) in [
+        ("sample.tar", &plain),
+        ("sample.tar.gz", &compressed),
+        ("sample.tgz", &compressed),
+    ] {
         let archive_path = root.path().join(name);
+        std::fs::write(&archive_path, bytes).unwrap();
         let (entries, truncated) = quickpeek::archive::entries(&archive_path, &|| false).unwrap();
         assert!(!truncated, "{name}");
         let note = entries
