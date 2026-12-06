@@ -7,7 +7,12 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
+        System::{
+            Com::*,
+            LibraryLoader::GetModuleHandleW,
+            Threading::GetCurrentProcessId,
+            Variant::{VARIANT, VT_I4},
+        },
         UI::{
             Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
             WindowsAndMessaging::*,
@@ -18,6 +23,7 @@ use windows::{
 
 pub mod caption;
 pub mod clipboard;
+mod coodesker;
 pub mod media;
 pub mod pdf;
 mod updates;
@@ -113,6 +119,63 @@ pub fn trace(message: &str) {
 
 static EDITABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static FOCUS_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+fn window_has_class(hwnd: HWND, class_name: &str) -> bool {
+    let mut name = [0u16; 128];
+    unsafe {
+        let len = GetClassNameW(hwnd, &mut name) as usize;
+        name[..len].iter().copied().eq(class_name.encode_utf16())
+    }
+}
+
+fn is_desktop_window(hwnd: HWND) -> bool {
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.is_invalid() {
+            return false;
+        }
+        if hwnd == shell {
+            return true;
+        }
+        if !window_has_class(hwnd, "WorkerW") {
+            return false;
+        }
+        // Explorer can move the desktop icon view to a WorkerW window.
+        let mut shell_pid = 0;
+        let mut window_pid = 0;
+        GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+        GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+        shell_pid != 0
+            && shell_pid == window_pid
+            && FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None).is_ok()
+    }
+}
+
+fn desktop_icon_focus(hwnd: HWND) -> Option<HWND> {
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if thread == 0
+            || GetGUIThreadInfo(thread, &mut info).is_err()
+            || (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 != 0
+        {
+            return None;
+        }
+        let focus = info.hwndFocus;
+        // A rename editor has its own focus window, so leave Space to the editor.
+        if (window_has_class(focus, "SysListView32")
+            && GetParent(focus).is_ok_and(|view| window_has_class(view, "SHELLDLL_DefView")))
+            || coodesker::desktop_view(hwnd) == Some(focus)
+        {
+            return Some(focus);
+        }
+        None
+    }
+}
+
 pub struct FocusMonitor(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl FocusMonitor {
     pub fn start(explorer: bool) -> Self {
@@ -126,13 +189,11 @@ impl FocusMonitor {
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
             while !cancelled.load(Ordering::Relaxed) {
                 let hwnd = GetForegroundWindow();
-                let mut owner = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut owner));
-                let mut class = [0u16; 128];
-                let len = GetClassNameW(hwnd, &mut class);
                 if if explorer {
-                    String::from_utf16_lossy(&class[..len as usize]) != "CabinetWClass"
+                    !window_has_class(hwnd, "CabinetWClass")
                 } else {
+                    let mut owner = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut owner));
                     owner != GetCurrentProcessId()
                 } {
                     FOCUS_WINDOW.store(0, Ordering::Release);
@@ -860,9 +921,63 @@ unsafe fn folder_view_order(folder: &IFolderView2, selected: &Path) -> Option<Ve
     crate::core::filter_explorer_order(selected, &raw)
 }
 
-pub(crate) fn explorer_context(foreground: HWND) -> Option<crate::core::LaunchContext> {
+fn shell_view_context(view: &IShellView) -> Option<crate::core::LaunchContext> {
+    unsafe {
+        let folder = view.cast::<IFolderView2>().ok()?;
+        let selection = folder.GetSelection(false).ok()?;
+        if selection.GetCount().ok()? == 0 {
+            return None;
+        }
+        let selected_item = selection.GetItemAt(0).ok()?;
+        let path = shell_item_path(&selected_item)?;
+        let nav_list = if shell_item_is_file_candidate(&selected_item) {
+            folder_view_order(&folder, &path)
+        } else {
+            None
+        };
+        Some(crate::core::LaunchContext { path, nav_list })
+    }
+}
+
+fn native_desktop_context(shell: &IShellWindows) -> Option<crate::core::LaunchContext> {
+    unsafe {
+        let mut desktop = VARIANT::default();
+        let location = &mut *desktop.Anonymous.Anonymous;
+        location.vt = VT_I4;
+        location.Anonymous.lVal = CSIDL_DESKTOP as i32;
+        let mut desktop_hwnd = 0;
+        let dispatch = shell
+            .FindWindowSW(
+                &desktop,
+                &VARIANT::default(),
+                SWC_DESKTOP,
+                &mut desktop_hwnd,
+                SWFO_NEEDDISPATCH,
+            )
+            .ok()?;
+        let browser = dispatch
+            .cast::<IServiceProvider>()
+            .ok()?
+            .QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
+            .ok()?;
+        shell_view_context(&browser.QueryActiveShellView().ok()?)
+    }
+}
+
+fn shell_selection_context(foreground: HWND) -> Option<crate::core::LaunchContext> {
     unsafe {
         let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        if is_desktop_window(foreground) {
+            // Coodesker can keep keyboard focus on Explorer's desktop list while
+            // managing its own file selection. Check both selection sources.
+            return native_desktop_context(&shell).or_else(|| {
+                let path = coodesker::selected_path(coodesker::desktop_view(foreground)?)?;
+                Some(crate::core::LaunchContext {
+                    path,
+                    nav_list: None,
+                })
+            });
+        }
         let mut has_tabs = false;
         let mut active_tab = None;
         let mut candidate =
@@ -899,23 +1014,7 @@ pub(crate) fn explorer_context(foreground: HWND) -> Option<crate::core::LaunchCo
                 if has_tabs && active_tab != Some(tab_hwnd) {
                     continue;
                 }
-                let view = tab.QueryActiveShellView().ok()?;
-                let folder = view.cast::<IFolderView2>().ok()?;
-                let selection = folder.GetSelection(false).ok()?;
-                if selection.GetCount().ok()? == 0 {
-                    return None;
-                }
-                let selected_item = selection.GetItemAt(0).ok()?;
-                let selected = shell_item_path(&selected_item)?;
-                let nav_list = if shell_item_is_file_candidate(&selected_item) {
-                    folder_view_order(&folder, &selected)
-                } else {
-                    None
-                };
-                return Some(crate::core::LaunchContext {
-                    path: selected,
-                    nav_list,
-                });
+                return shell_view_context(&tab.QueryActiveShellView().ok()?);
             }
             if has_tabs {
                 continue;
@@ -975,11 +1074,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 && GetAsyncKeyState(VK_SHIFT.0 as i32) >= 0
             {
                 let hwnd = GetForegroundWindow();
-                let mut name = [0u16; 128];
-                let n = GetClassNameW(hwnd, &mut name);
-                if String::from_utf16_lossy(&name[..n as usize]) == "CabinetWClass" {
+                let explorer = window_has_class(hwnd, "CabinetWClass");
+                if explorer || (is_desktop_window(hwnd) && desktop_icon_focus(hwnd).is_some()) {
                     // Leave Space untouched in search/address/rename fields, including Win11 XAML fields.
-                    let editing_or_unknown = is_editing(hwnd);
+                    let editing_or_unknown = explorer && is_editing(hwnd);
                     let was_down = SPACE_DOWN.swap(true, Ordering::Relaxed);
                     if !was_down || GetAsyncKeyState(VK_SPACE.0 as i32) >= 0 {
                         let _ = PostMessageW(
@@ -1122,6 +1220,17 @@ fn standby_worker() -> Option<std::process::Child> {
         .ok()
 }
 
+fn shell_selection_has_focus(hwnd: HWND, automation: Option<&IUIAutomation>) -> bool {
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return false;
+    }
+    if is_desktop_window(hwnd) {
+        desktop_icon_focus(hwnd).is_some()
+    } else {
+        !focused_editable(automation, true)
+    }
+}
+
 fn selection_worker(requests: std::sync::mpsc::Receiver<isize>) {
     unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
@@ -1162,14 +1271,14 @@ fn selection_worker(requests: std::sync::mpsc::Receiver<isize>) {
                 let Ok(target) = requests.recv() else { break };
                 trace("preview request");
                 let hwnd = HWND(target as *mut _);
-                if GetForegroundWindow() != hwnd || focused_editable(automation.as_ref(), true) {
+                if !shell_selection_has_focus(hwnd, automation.as_ref()) {
                     continue;
                 }
-                let mut context = explorer_context(hwnd);
+                let mut context = shell_selection_context(hwnd);
                 if context.is_none() {
                     std::thread::sleep(std::time::Duration::from_millis(25));
-                    if GetForegroundWindow() == hwnd && !focused_editable(automation.as_ref(), true) {
-                        context = explorer_context(hwnd);
+                    if shell_selection_has_focus(hwnd, automation.as_ref()) {
+                        context = shell_selection_context(hwnd);
                     }
                 }
                 let Some(context) = context else {
@@ -1274,15 +1383,25 @@ pub fn run_broker() -> Result<(), String> {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || selection_worker(rx));
+        coodesker::start();
         REQUESTS.with(|q| *q.borrow_mut() = Some(tx));
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance.into()), 0)
             .map_err(|e| e.to_string())?;
+        let coodesker_mouse = SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(coodesker::mouse),
+            Some(instance.into()),
+            0,
+        );
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         let _ = UnhookWindowsHookEx(hook);
+        if let Ok(hook) = coodesker_mouse {
+            let _ = UnhookWindowsHookEx(hook);
+        }
         REQUESTS.with(|q| q.borrow_mut().take());
         let _ = worker.join();
         trace("broker loop ended and hook removed");

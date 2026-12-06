@@ -1,4 +1,4 @@
-#define AppVersion "0.1.24"
+#define AppVersion "0.1.25"
 #define Bundle "QuickPeek-" + AppVersion + "-windows-x64"
 
 [Setup]
