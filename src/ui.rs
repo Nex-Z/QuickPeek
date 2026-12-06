@@ -176,13 +176,13 @@ impl Preview {
     }
     fn media_bottom_reserve(&self) -> f64 {
         let is_video = self.kind() == Kind::Video;
-        let compact = platform::content_width(self.info) < if is_video { 780.0 } else { 520.0 };
+        let compact = platform::content_width(self.info) < if is_video { 900.0 } else { 580.0 };
         let has_feedback = !self.frame_error.is_empty() || !self.frame_status.is_empty();
         match (compact, has_feedback) {
-            (true, true) => 144.0,
-            (true, false) => 124.0,
+            (true, true) => 152.0,
+            (true, false) => 132.0,
             (false, true) => 112.0,
-            (false, false) => 88.0,
+            (false, false) => 92.0,
         }
     }
 }
@@ -1311,8 +1311,8 @@ impl Preview {
                 let icon = |symbol, label: &str, tip: &str, msg| {
                     Button::new()
                         .style(ButtonStyle::Subtle)
-                        .width(40.0)
-                        .height(36.0)
+                        .min_width(48.0)
+                        .height(40.0)
                         .resource_overrides(button_colors(white))
                         .automation_name(label)
                         .on_click(c.message(msg))
@@ -1337,8 +1337,8 @@ impl Preview {
                         playback.push(
                             Button::new()
                                 .style(ButtonStyle::Subtle)
-                                .width(40.0)
-                                .height(36.0)
+                                .min_width(48.0)
+                                .height(40.0)
                                 .resource_overrides(button_colors(white))
                                 .automation_name(label)
                                 .is_enabled(can_step)
@@ -1363,7 +1363,7 @@ impl Preview {
                     )
                 };
                 let compact =
-                    platform::content_width(self.info) < if video { 780.0 } else { 520.0 };
+                    platform::content_width(self.info) < if video { 900.0 } else { 580.0 };
                 let mut right_controls: Vec<View> = vec![
                     icon(
                         if self.muted || self.volume == 0.0 {
@@ -1385,7 +1385,7 @@ impl Preview {
                         .into(),
                     Button::new()
                         .style(ButtonStyle::Subtle)
-                        .width(48.0)
+                        .min_width(64.0)
                         .resource_overrides(button_colors(white))
                         .automation_name("播放速度")
                         .on_click(c.message(Msg::Rate))
@@ -1396,8 +1396,8 @@ impl Preview {
                     right_controls.push(
                         Button::new()
                             .style(ButtonStyle::Subtle)
-                            .width(38.0)
-                            .height(36.0)
+                            .min_width(48.0)
+                            .height(40.0)
                             .resource_overrides(button_colors(white))
                             .automation_name("复制当前帧")
                             .is_enabled(can_capture)
@@ -1408,8 +1408,8 @@ impl Preview {
                     right_controls.push(
                         Button::new()
                             .style(ButtonStyle::Subtle)
-                            .width(38.0)
-                            .height(36.0)
+                            .min_width(48.0)
+                            .height(40.0)
                             .resource_overrides(button_colors(white))
                             .automation_name("保存当前帧")
                             .is_enabled(can_capture)
@@ -1437,7 +1437,7 @@ impl Preview {
                         GridLength::Auto,
                     ])
                     .children((
-                        row(playback, 2.0),
+                        row(playback, 4.0),
                         TextBlock::new()
                             .grid_column(1)
                             .margin(Thickness::xy(10.0, 0.0))
@@ -1457,7 +1457,7 @@ impl Preview {
                             .grid_row(if compact { 1 } else { 0 })
                             .grid_column(if compact { 0 } else { 3 })
                             .grid_column_span(if compact { 4 } else { 1 })
-                            .children((row(right_controls, 2.0),)),
+                            .children((row(right_controls, 4.0),)),
                     ));
                 let feedback = if !self.frame_error.is_empty() {
                     Some((&self.frame_error, Color::rgb(254, 178, 178)))
