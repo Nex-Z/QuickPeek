@@ -287,7 +287,7 @@ async function testMermaidAndLatex(port) {
       hasLatexSource: document.getElementById('content').textContent.includes('E = mc^2'),
     })`);
     assert.equal(rawState.isTextView, true, 'Ctrl+R should switch Markdown to source view');
-    assert.equal(rawState.modeHidden, false, 'Mode button should show in raw view to return');
+    assert.equal(rawState.modeHidden, true, 'Source toggle stays in the native title bar');
     assert.equal(rawState.hasMermaidFence, true, 'Source view should display raw Mermaid fence');
     assert.equal(rawState.hasLatexSource, true, 'Source view should display raw LaTeX');
 

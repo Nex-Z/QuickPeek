@@ -96,14 +96,17 @@ async function main(){
     assert(await client.evaluate("!!document.querySelector('iframe')"));
    }
    if(kind==='json') assert.equal(await client.evaluate("/\\n  \"/.test(document.getElementById('content').textContent)"),true);
-   if(['html','csv','json'].includes(kind)) {
-    await client.evaluate("document.getElementById('mode').click()");
+   if(['html','csv','markdown','json'].includes(kind)) {
+    const toggle=kind==='json'?"document.getElementById('mode').click()":"window.toggleRaw()";
+    if(kind!=='json')assert.equal(await client.evaluate("document.querySelector('header').offsetHeight"),0);
+    await client.evaluate(toggle);
+    if(kind!=='json')assert.equal(await client.evaluate("document.querySelector('header').offsetHeight"),0);
     assert.equal(await client.evaluate("document.getElementById('mode').textContent"),'预览');
     assert((await client.evaluate("document.querySelectorAll('pre').length"))>0);
-    await client.evaluate("document.getElementById('mode').click()");
+    await client.evaluate(toggle);
    }
    if(['html','json','code'].includes(kind)) {
-    if(kind==='html')await client.evaluate("document.getElementById('mode').click()");
+    if(kind==='html')await client.evaluate("window.toggleRaw()");
     await sleep(350);
     assert((await client.evaluate("document.querySelectorAll('[class^=hljs-]').length"))>0,kind+' syntax highlighting');
    }

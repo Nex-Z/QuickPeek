@@ -6,7 +6,7 @@ const isTable=data.kind==='csv'||data.kind==='spreadsheet';
 const richFile=['word','power_point','archive','svg','email','rtf','epub'].includes(data.kind);
 const isDocument=richFile||data.kind==='markdown'||data.kind==='html';
 const canToggleRaw=!richFile&&['markdown','html','csv','json'].includes(data.kind);
-$('mode').hidden=richFile||['text','code','spreadsheet','markdown'].includes(data.kind);
+$('mode').hidden=data.kind!=='json';
 $('format').hidden=data.kind!=='json';
 $('notice').textContent=data.notice;
 data.sheets.forEach((s,i)=>{const option=document.createElement('option');option.value=i;option.textContent=s.name;$('sheets').append(option)});
@@ -501,7 +501,6 @@ async function enhanceMarkdownPage(pageHtml,generation){
 function render(){
  $('status').textContent='';renderId++;const generation=renderId;observer?.disconnect();observer=null;copyAll=false;
  content.replaceChildren();content.scrollTop=0;content.scrollLeft=0;delete content.dataset.ready;delete content.dataset.enhanced;
- if(data.kind==='markdown')$('mode').hidden=!raw;
  $('mode').textContent=raw?'预览':'源码';$('mode').setAttribute('aria-pressed',raw);
  document.querySelector('footer').hidden=!isTable||raw;
  if(data.kind==='svg'){showVectorImage();return}

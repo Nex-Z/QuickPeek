@@ -917,6 +917,19 @@ impl Component for Preview {
                 Color::argb(0, 0, 0, 0)
             })
             .content(pin);
+        let source_toggle = matches!(self.kind(), Kind::Html | Kind::Markdown | Kind::Csv);
+        let actions = if source_toggle {
+            let source = Button::new()
+                .style(ButtonStyle::Subtle)
+                .width(caption::BUTTON_WIDTH as f64)
+                .height(caption::HEIGHT as f64)
+                .automation_name("切换源码与预览 (Ctrl+R)")
+                .on_click(c.message(Msg::Raw))
+                .content(TextBlock::new().text("</>").font_size(13.0));
+            row(vec![source, pin.into()], 0.0)
+        } else {
+            pin.into()
+        };
         let titlebar = Grid::new().height(caption::HEIGHT as f64).children((
             // RightHeader selects WinUI's 48-DIP template; shift its center onto
             // the 32-DIP native caption while compensating for its reserved inset.
@@ -929,7 +942,7 @@ impl Component for Preview {
                     -platform::caption::right_compensation(),
                     0.0,
                 ))
-                .slot(TitleBarSlot::RightHeader, pin),
+                .slot(TitleBarSlot::RightHeader, actions),
             Image::new()
                 .source_data(EncodedImage::new(Arc::<[u8]>::from(
                     include_bytes!("../assets/QuickPeek.ico").as_slice(),
@@ -945,7 +958,12 @@ impl Component for Preview {
                 .foreground(ink)
                 .font_size(caption::TEXT_SIZE as f64)
                 .text_trimming(TextTrimming::CharacterEllipsis)
-                .margin(Thickness::new(caption::TEXT_LEFT as f64, 0.0, 200.0, 0.0))
+                .margin(Thickness::new(
+                    caption::TEXT_LEFT as f64,
+                    0.0,
+                    200.0 + if source_toggle { caption::BUTTON_WIDTH as f64 } else { 0.0 },
+                    0.0,
+                ))
                 .vertical_alignment(VerticalAlignment::Center),
         ));
         let content = self.content(c, ink, muted);
