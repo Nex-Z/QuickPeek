@@ -90,20 +90,14 @@ async function main(){
     assert.equal(await client.evaluate("document.querySelector('iframe').getAttribute('sandbox')"),'');
     assert.equal(await client.evaluate("document.querySelector('iframe').srcdoc.includes('<h1>')"),true);
    }
-   if(kind==='markdown'){
-    assert(await client.evaluate("document.getElementById('mode').hidden"));
-    await client.evaluate("document.getElementById('mode').click()");
-    assert(await client.evaluate("!!document.querySelector('iframe')"));
-   }
    if(kind==='json') assert.equal(await client.evaluate("/\\n  \"/.test(document.getElementById('content').textContent)"),true);
    if(['html','csv','markdown','json'].includes(kind)) {
-    const toggle=kind==='json'?"document.getElementById('mode').click()":"window.toggleRaw()";
-    if(kind!=='json')assert.equal(await client.evaluate("document.querySelector('header').offsetHeight"),0);
-    await client.evaluate(toggle);
-    if(kind!=='json')assert.equal(await client.evaluate("document.querySelector('header').offsetHeight"),0);
-    assert.equal(await client.evaluate("document.getElementById('mode').textContent"),'预览');
+    assert.equal(await client.evaluate("document.querySelector('header').offsetHeight"),0);
+    await client.evaluate("window.toggleRaw()");
+    assert.equal(await client.evaluate("document.querySelector('header').offsetHeight"),0);
+    assert.equal(await client.evaluate("raw"),true);
     assert((await client.evaluate("document.querySelectorAll('pre').length"))>0);
-    await client.evaluate(toggle);
+    await client.evaluate(kind==="json"?"window.formatJson()":"window.toggleRaw()");assert.equal(await client.evaluate("raw"),false);
    }
    if(['html','json','code'].includes(kind)) {
     if(kind==='html')await client.evaluate("window.toggleRaw()");

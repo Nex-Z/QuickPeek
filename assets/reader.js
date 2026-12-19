@@ -6,8 +6,6 @@ const isTable=data.kind==='csv'||data.kind==='spreadsheet';
 const richFile=['word','power_point','archive','svg','email','rtf','epub'].includes(data.kind);
 const isDocument=richFile||data.kind==='markdown'||data.kind==='html';
 const canToggleRaw=!richFile&&['markdown','html','csv','json'].includes(data.kind);
-$('mode').hidden=data.kind!=='json';
-$('format').hidden=data.kind!=='json';
 $('notice').textContent=data.notice;
 data.sheets.forEach((s,i)=>{const option=document.createElement('option');option.value=i;option.textContent=s.name;$('sheets').append(option)});
 $('sheets').hidden=data.kind==='csv';
@@ -501,7 +499,6 @@ async function enhanceMarkdownPage(pageHtml,generation){
 function render(){
  $('status').textContent='';renderId++;const generation=renderId;observer?.disconnect();observer=null;copyAll=false;
  content.replaceChildren();content.scrollTop=0;content.scrollLeft=0;delete content.dataset.ready;delete content.dataset.enhanced;
- $('mode').textContent=raw?'预览':'源码';$('mode').setAttribute('aria-pressed',raw);
  document.querySelector('footer').hidden=!isTable||raw;
  if(data.kind==='svg'){showVectorImage();return}
  if(data.kind==='archive'){showArchive();return}
@@ -548,8 +545,7 @@ function render(){
  content.className='text-view';showText(raw?(data.source??data.text):data.text);content.dataset.ready='true';content.dataset.enhanced='true';
 }
 window.toggleRaw=()=>{if(!canToggleRaw)return;raw=!raw;render()};
-$('mode').onclick=()=>{if(!$('mode').hidden){raw=!raw;render()}};
-$('format').onclick=()=>{raw=false;render()};
+window.formatJson=()=>{if(data.kind==='json'&&raw){raw=false;render()}};
 $('previous').onclick=()=>{page--;render()};$('next').onclick=()=>{page++;render()};
 $('sheets').onchange=()=>{sheet=Number($('sheets').value);page=0;render()};
 let timer;$('find').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{query=$('find').value.toLocaleLowerCase();page=0;render()},120)};

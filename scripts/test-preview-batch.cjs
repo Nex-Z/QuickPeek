@@ -210,7 +210,7 @@ async function testMermaidAndLatex(port) {
       return {
         docSandbox: docFrame?.getAttribute('sandbox'),
         sbSandbox: sbFrame?.getAttribute('sandbox'),
-        modeHidden: document.getElementById('mode').hidden,
+        modeHidden: !document.getElementById('mode'),
         imgCount: imgs.length,
         imgs,
         failedMermaid,
@@ -282,7 +282,7 @@ async function testMermaidAndLatex(port) {
     await waitReady(client);
     const rawState = await client.evaluate(`({
       isTextView: document.getElementById('content').classList.contains('text-view'),
-      modeHidden: document.getElementById('mode').hidden,
+      modeHidden: !document.getElementById('mode'),
       hasMermaidFence: document.getElementById('content').textContent.includes('sequenceDiagram'),
       hasLatexSource: document.getElementById('content').textContent.includes('E = mc^2'),
     })`);
@@ -295,7 +295,7 @@ async function testMermaidAndLatex(port) {
     await waitEnhanced(client);
     const backState = await client.evaluate(`({
       isDocView: document.getElementById('content').classList.contains('document-view'),
-      modeHidden: document.getElementById('mode').hidden,
+      modeHidden: !document.getElementById('mode'),
       hasImgs: new DOMParser().parseFromString(document.querySelector('#content iframe')?.srcdoc || '', 'text/html').querySelectorAll('.mermaid-scroll img').length,
     })`);
     assert.equal(backState.isDocView, true, 'Second Ctrl+R should return to rendered Markdown');

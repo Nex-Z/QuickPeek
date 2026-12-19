@@ -88,6 +88,7 @@ enum Msg {
     Rate,
     Maximize,
     Raw,
+    FormatJson,
     Search(String),
     Find,
     FocusSearch,
@@ -514,12 +515,14 @@ impl Component for Preview {
                 self.image_status.clear();
             }
             Msg::Info => self.info = !self.info,
+            Msg::FormatJson => {
+                if let Some(reader) = self.reader.borrow().as_ref() {
+                    let _ = reader.execute_script("window.formatJson()", |_| {});
+                }
+            }
             Msg::Raw => {
                 if let Some(reader) = self.reader.borrow().as_ref() {
-                    let _ = reader.execute_script(
-                        "window.toggleRaw ? window.toggleRaw() : document.getElementById('mode').click()",
-                        |_| {},
-                    );
+                    let _ = reader.execute_script("window.toggleRaw?.()", |_| {});
                 } else {
                     self.raw = !self.raw;
                 }
@@ -917,8 +920,24 @@ impl Component for Preview {
                 Color::argb(0, 0, 0, 0)
             })
             .content(pin);
-        let source_toggle = matches!(self.kind(), Kind::Html | Kind::Markdown | Kind::Csv);
-        let actions = if source_toggle {
+        let mut actions = Vec::new();
+        let mut caption_inset = 200.0;
+        if self.kind() == Kind::Json {
+            actions.push(
+                Button::new()
+                    .style(ButtonStyle::Subtle)
+                    .width(76.0)
+                    .height(caption::HEIGHT as f64)
+                    .automation_name("格式化 JSON")
+                    .on_click(c.message(Msg::FormatJson))
+                    .content(TextBlock::new().text("格式化").font_size(12.0)),
+            );
+            caption_inset += 76.0;
+        }
+        if matches!(
+            self.kind(),
+            Kind::Html | Kind::Markdown | Kind::Csv | Kind::Json
+        ) {
             let source = Button::new()
                 .style(ButtonStyle::Subtle)
                 .width(caption::BUTTON_WIDTH as f64)
@@ -926,10 +945,10 @@ impl Component for Preview {
                 .automation_name("切换源码与预览 (Ctrl+R)")
                 .on_click(c.message(Msg::Raw))
                 .content(TextBlock::new().text("</>").font_size(13.0));
-            row(vec![source, pin.into()], 0.0)
-        } else {
-            pin.into()
-        };
+            actions.push(source);
+            caption_inset += caption::BUTTON_WIDTH as f64;
+        }
+        actions.push(pin);
         let titlebar = Grid::new().height(caption::HEIGHT as f64).children((
             // RightHeader selects WinUI's 48-DIP template; shift its center onto
             // the 32-DIP native caption while compensating for its reserved inset.
@@ -942,7 +961,7 @@ impl Component for Preview {
                     -platform::caption::right_compensation(),
                     0.0,
                 ))
-                .slot(TitleBarSlot::RightHeader, actions),
+                .slot(TitleBarSlot::RightHeader, row(actions, 0.0)),
             Image::new()
                 .source_data(EncodedImage::new(Arc::<[u8]>::from(
                     include_bytes!("../assets/QuickPeek.ico").as_slice(),
@@ -961,7 +980,7 @@ impl Component for Preview {
                 .margin(Thickness::new(
                     caption::TEXT_LEFT as f64,
                     0.0,
-                    200.0 + if source_toggle { caption::BUTTON_WIDTH as f64 } else { 0.0 },
+                    caption_inset,
                     0.0,
                 ))
                 .vertical_alignment(VerticalAlignment::Center),
@@ -1128,7 +1147,12 @@ impl Preview {
                 let mut entries = Vec::new();
                 let mut navigation = Vec::new();
                 if let Some(parent) = self.path.as_deref().and_then(|p| p.parent()) {
-                    navigation.push(self.button("↑ 上一级", Msg::Browse(parent.into()), c));
+                    navigation.push(
+                        Button::new()
+                            .style(ButtonStyle::Subtle)
+                            .on_click(c.message(Msg::Browse(parent.into())))
+                            .content("↑  上一级"),
+                    );
                 }
                 if self.pages > 1 {
                     if self.page > 0 {
@@ -1143,11 +1167,71 @@ impl Preview {
                         navigation.push(self.button("下一页", Msg::Page(1), c));
                     }
                 }
-                entries.push(row(navigation, 8.));
+                let folder = self
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or("文件夹".into());
+                let heading = Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .margin(Thickness::xy(4.0, 12.0))
+                    .children((
+                        TextBlock::new()
+                            .text(folder.as_ref())
+                            .font_size(22.0)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .foreground(ink)
+                            .text_trimming(TextTrimming::CharacterEllipsis),
+                        Border::new().grid_column(1).content(row(navigation, 8.0)),
+                    ));
+                entries.push(heading);
+                let mut files = Vec::new();
+                let columns = |name: View, kind: String, size: String| {
+                    Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                        .children((
+                            name,
+                            TextBlock::new()
+                                .grid_column(1)
+                                .width(110.0)
+                                .foreground(muted)
+                                .font_size(13.0)
+                                .text(kind)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            Border::new()
+                                .grid_column(2)
+                                .width(92.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .content(
+                                    TextBlock::new()
+                                        .foreground(muted)
+                                        .font_size(13.0)
+                                        .text(size)
+                                        .horizontal_alignment(HorizontalAlignment::Right),
+                                ),
+                        ))
+                };
+                files.push(
+                    Border::new()
+                        .padding(Thickness::xy(12.0, 10.0))
+                        .content(columns(
+                            TextBlock::new()
+                                .foreground(muted)
+                                .font_size(13.0)
+                                .text(format!("名称   ·   {} 项", doc.children.len()))
+                                .into(),
+                            "类型".into(),
+                            "大小".into(),
+                        )),
+                );
                 if doc.children.is_empty() {
-                    entries.push(
+                    files.push(
                         TextBlock::new()
                             .text("此文件夹为空")
+                            .margin(32.0)
+                            .horizontal_alignment(HorizontalAlignment::Center)
                             .foreground(muted)
                             .into(),
                     );
@@ -1159,9 +1243,41 @@ impl Preview {
                     .take(core::PAGE_LINES)
                 {
                     let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-                    entries.push(
+                    let kind = if entry.directory {
+                        "文件夹".into()
+                    } else {
+                        entry
+                            .path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_uppercase)
+                            .unwrap_or_else(|| "文件".into())
+                    };
+                    let icon = if entry.directory {
+                        Symbol::Folder
+                    } else {
+                        Symbol::Document
+                    };
+                    let label = Grid::new()
+                        .columns([GridLength::Auto, GridLength::STAR])
+                        .children((
+                            Viewbox::new()
+                                .width(17.0)
+                                .height(17.0)
+                                .slot(ViewboxSlot::Child, SymbolIcon::new().symbol(icon)),
+                            TextBlock::new()
+                                .grid_column(1)
+                                .margin(Thickness::xy(12.0, 0.0))
+                                .text(name.as_ref())
+                                .foreground(ink)
+                                .text_trimming(TextTrimming::CharacterEllipsis),
+                        ));
+                    files.push(
                         Button::new()
                             .style(ButtonStyle::Subtle)
+                            .height(44.0)
+                            .horizontal_content_alignment(HorizontalAlignment::Stretch)
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .automation_name(name.as_ref())
                             .on_click(c.message(if entry.directory {
@@ -1169,27 +1285,32 @@ impl Preview {
                             } else {
                                 Msg::PreviewChild(entry.path.clone())
                             }))
-                            .content(row(
-                                vec![
-                                    SymbolIcon::new()
-                                        .symbol(if entry.directory {
-                                            Symbol::Folder
-                                        } else {
-                                            Symbol::Document
-                                        })
-                                        .into(),
-                                    TextBlock::new()
-                                        .text(name.as_ref())
-                                        .text_trimming(TextTrimming::CharacterEllipsis)
-                                        .into(),
-                                ],
-                                10.,
+                            .content(columns(
+                                label,
+                                kind,
+                                entry.bytes.map(core::size).unwrap_or_else(|| "—".into()),
                             )),
                     );
                 }
+                let surface = if self.dark {
+                    Color::argb(155, 49, 54, 63)
+                } else {
+                    Color::argb(190, 255, 255, 255)
+                };
+                entries.push(
+                    Border::new()
+                        .background(surface)
+                        .corner_radius(10.0)
+                        .padding(6.0)
+                        .content(column(files, 1.0)),
+                );
                 ScrollViewer::new()
                     .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                    .content(Border::new().padding(12.).content(column(entries, 3.)))
+                    .content(
+                        Border::new()
+                            .padding(Thickness::xy(28.0, 12.0))
+                            .content(column(entries, 4.0)),
+                    )
             }
             Kind::Pdf => {
                 let path = self.path.as_ref().unwrap().clone();

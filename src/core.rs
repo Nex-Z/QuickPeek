@@ -135,6 +135,7 @@ pub struct Span {
 pub struct FolderEntry {
     pub path: PathBuf,
     pub directory: bool,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +182,11 @@ fn load_document(
             let entry = entry.map_err(|e| e.to_string())?;
             let child = entry.path();
             children.push(FolderEntry {
+                bytes: entry
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len()),
                 directory: entry
                     .file_type()
                     .is_ok_and(|t| t.is_dir() || (t.is_symlink() && child.is_dir())),
