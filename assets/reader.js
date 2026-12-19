@@ -74,7 +74,7 @@ function prepareRichPages(){
  richHead=richFile||data.kind==='markdown'?'<style>'+docStyle+'</style>':'';
  if(data.rendered_pages?.length){richPages=data.rendered_pages;return}
  richPages=[html];
- if(html.length<512*1024)return;
+ if(data.kind==='html'||html.length<512*1024)return;
  const parsed=new DOMParser().parseFromString(html,'text/html');
  let root=parsed.body;
  // Preserve each complete block and any single enclosing container. Never
@@ -523,7 +523,12 @@ function render(){
     content.dataset.ready='true';
     if(markEnhanced)content.dataset.enhanced='true';
    };
-   frame.srcdoc='<!doctype html><meta charset="utf-8">'+policy+richHead+bodyHtml;
+   if(data.kind==='html'&&data.sandbox){
+    frame.setAttribute('sandbox','allow-scripts');
+    frame.src=data.sandbox;
+   }else{
+    frame.srcdoc='<!doctype html><meta charset="utf-8">'+policy+richHead+bodyHtml;
+   }
    content.replaceChildren(frame);
   };
   const pageHtml=pages[page];

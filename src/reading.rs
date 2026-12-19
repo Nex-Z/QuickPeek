@@ -212,7 +212,20 @@ pub fn prepare(
             .unwrap_or("plaintext"),
         _ => "plaintext",
     };
-    let sandbox = if doc.kind == Kind::Markdown && (has_mermaid || has_math) {
+    // srcdoc inherits the reader's CSP. Keep inline scripts confined to a
+    // separate sandboxed document without relaxing the reader's policy.
+    let sandbox = if doc.kind == Kind::Html {
+        let filename = format!("{stem}.sandbox.html");
+        let target = directory.join(&filename);
+        preview.1.push(target.clone());
+        let mut writer = BufWriter::new(std::fs::File::create(target).map_err(|e| e.to_string())?);
+        writer.write_all(br#"<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';">
+"#).map_err(|e| e.to_string())?;
+        writer.write_all(doc.text.as_bytes()).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        Some(filename)
+    } else if doc.kind == Kind::Markdown && (has_mermaid || has_math) {
         let filename = format!("{stem}.sandbox.html");
         let target = directory.join(&filename);
         preview.1.push(target.clone());

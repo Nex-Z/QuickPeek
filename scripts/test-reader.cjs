@@ -9,7 +9,14 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'QuickPeek-reader-test-'));
 const csv = path.join(temp, 'rows.csv');
 fs.writeFileSync(csv, 'name,note\n'+Array.from({length:5000},(_,i)=>`row${i},"hello, ${i}"`).join('\n'));
 const html = path.join(temp, 'page.html');
-fs.writeFileSync(html, '<h1>HTML preview</h1><p>Rendered page</p><script>window.injected=true</script>');
+fs.writeFileSync(html, `<h1>HTML preview</h1><p>Rendered page</p><script>
+window.injected=true;
+let isolated=false;
+try { parent.document } catch { isolated=true }
+Promise.all(['https://example.invalid/', 'file:///C:/'].map(url =>
+  fetch(url).then(()=>false,()=>true)
+)).then(blocked=>parent.postMessage({isolated,blocked},'*'));
+</script>`);
 const cases = [
   ['log', 'F:/Download/pytorch-2026-06-10_11-06-48.log'],
   ['markdown', 'F:/Download/锤子便签复刻版_短版prd与颜色系统.md'],
@@ -66,7 +73,20 @@ async function main(){
     await client.evaluate("const range=document.createRange();range.selectNodeContents(document.getElementById('content'));getSelection().removeAllRanges();getSelection().addRange(range)");
     assert((await client.evaluate("getSelection().toString().length"))>100000);
    }
-   if(['markdown','html'].includes(kind)) {
+   if(kind==='html'){
+    assert.equal(await client.evaluate("document.querySelector('iframe').getAttribute('sandbox')"),'allow-scripts');
+    const result=await client.evaluate(`new Promise(resolve=>{
+      const frame=document.querySelector('iframe');
+      window.addEventListener('message',event=>{
+        if(event.source===frame.contentWindow && event.origin==='null')resolve(event.data);
+      });
+      setTimeout(()=>resolve(null),3000);
+      frame.src=frame.src;
+    })`);
+    assert.deepEqual(result,{isolated:true,blocked:[true,true]});
+    assert.equal(await client.evaluate("window.injected===undefined"),true);
+   }
+   if(kind==='markdown') {
     assert.equal(await client.evaluate("document.querySelector('iframe').getAttribute('sandbox')"),'');
     assert.equal(await client.evaluate("document.querySelector('iframe').srcdoc.includes('<h1>')"),true);
    }
